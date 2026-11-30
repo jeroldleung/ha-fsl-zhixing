@@ -5,10 +5,12 @@ from collections import deque
 from collections.abc import Callable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass
+import ipaddress
 import logging
 import random
 import socket
 import struct
+from urllib.parse import urlsplit, urlunsplit
 
 from .const import (
     DEFAULT_CLIENT_MAC,
@@ -74,6 +76,45 @@ def format_mac_bytes(raw: bytes) -> str:
     if len(raw) != 6:
         raise ValueError(f"Expected 6 MAC bytes, got {len(raw)}")
     return ":".join(f"{byte:02x}" for byte in raw)
+
+
+def redact_url(url: str) -> str:
+    """Redact query strings and fragments from a URL before logging."""
+    parsed = urlsplit(url)
+    if not parsed.query and not parsed.fragment:
+        return url
+    base = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, "", ""))
+    return f"{base}?<redacted>" if parsed.query else base
+
+
+def _normalize_device_url(raw_url: str) -> str:
+    """Ensure a Type 6 config URL includes an explicit HTTP(S) scheme."""
+    if raw_url.lower().startswith(("http://", "https://")):
+        return raw_url
+
+    normalized = raw_url.removeprefix("//")
+    parsed = urlsplit(f"//{normalized}")
+    host = parsed.hostname or ""
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+
+    is_ip = False
+    if host:
+        try:
+            ipaddress.ip_address(host)
+            is_ip = True
+        except ValueError:
+            is_ip = False
+
+    if port == 443:
+        scheme = "https"
+    elif port is not None or is_ip:
+        scheme = "http"
+    else:
+        scheme = "https"
+    return f"{scheme}://{normalized}"
 
 
 def pack_frame(msg_type: int, seq: int, payload: bytes = b"") -> bytes:
@@ -272,7 +313,9 @@ class FSLUdpClient(asyncio.DatagramProtocol):
             for key, future in list(self._pending.items()):
                 self._pending.pop(key, None)
                 if not future.done():
-                    future.set_exception(FSLTransportError(str(exc)))
+                    future.set_exception(
+                        FSLTransportError(str(exc) or type(exc).__name__)
+                    )
 
     def _send_raw(
         self, frame: bytes, addr: tuple[str, int] | None = None
@@ -444,14 +487,26 @@ class FSLUdpClient(asyncio.DatagramProtocol):
 
     async def async_get_device_url(self, *, timeout: float | None = None) -> str:
         """Send Type 5 and return the single-use config JSON URL from Type 6."""
+        _LOGGER.debug(
+            "Sending Type 5 device config URL request to %s:%s",
+            self._host,
+            self._port,
+        )
         payload = await self.async_request(
             MSG_DEV_URL_REQ, MSG_DEV_URL_RESP, timeout=timeout
         )
-        url = payload.rstrip(b"\x00").decode("utf-8", errors="replace").strip()
-        if not url:
+        raw_url = (
+            payload.split(b"\x00", 1)[0].decode("utf-8", errors="replace").strip()
+        )
+        if not raw_url:
             raise FSLTransportError("Gateway returned an empty Type 6 config URL")
-        if not url.lower().startswith(("http://", "https://")):
-            url = f"http://{url}"
+        url = _normalize_device_url(raw_url)
+        _LOGGER.debug(
+            "Received Type 6 device config URL from %s:%s: %s",
+            self._host,
+            self._port,
+            redact_url(url),
+        )
         return url
 
     async def async_send_short_control(

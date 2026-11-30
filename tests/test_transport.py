@@ -22,6 +22,7 @@ from custom_components.ha_fsl_zhixing.transport import (
     pack_frame,
     parse_mac_bytes,
     parse_telemetry_chunks,
+    redact_url,
     unpack_frame,
 )
 import pytest
@@ -280,7 +281,17 @@ async def test_request_timeout_and_malformed_datagram(
         pytest.param(
             "192.168.1.50:50397/family.dat",
             "http://192.168.1.50:50397/family.dat",
-            id="schemeless",
+            id="schemeless-local-ip-port",
+        ),
+        pytest.param(
+            "api.ibroadlink.com/ec4/v1/system/configfile?token=abc",
+            "https://api.ibroadlink.com/ec4/v1/system/configfile?token=abc",
+            id="schemeless-cloud-domain",
+        ),
+        pytest.param(
+            "192.168.1.50:50397/family.dat\x00trailing",
+            "http://192.168.1.50:50397/family.dat",
+            id="nul-terminated-buffer",
         ),
         pytest.param(
             "http://192.168.1.50:50397/family.dat",
@@ -322,3 +333,17 @@ async def test_get_device_url_empty_raises(
             await client.async_get_device_url(timeout=0.1)
     finally:
         await client.async_close()
+
+
+def test_redact_url_strips_query_and_fragment() -> None:
+    """Hide query tokens when logging Type 6 manifest URLs."""
+    assert (
+        redact_url("http://192.168.1.50:50397/family.dat")
+        == "http://192.168.1.50:50397/family.dat"
+    )
+    assert (
+        redact_url(
+            "https://device-gateway-tp-35-dev.ibroadlink.com/dev2cloud/privatedata/v1/querybyauthcode?authcode=secret123#frag"
+        )
+        == "https://device-gateway-tp-35-dev.ibroadlink.com/dev2cloud/privatedata/v1/querybyauthcode?<redacted>"
+    )

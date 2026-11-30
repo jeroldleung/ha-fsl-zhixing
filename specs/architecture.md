@@ -7,7 +7,7 @@
 ## Core Objectives
 
 1. **Zero-Cloud Control:** Execute all single-light control commands locally over UDP.
-2. **Automatic Topology & Area Discovery:** Fetch the gateway manifest (`devlist` and `familyInfo`) over temporary HTTP (Type 5/6) and map FSL rooms and lights to Home Assistant Areas and Devices automatically.
+2. **Automatic Topology & Area Discovery:** Fetch the gateway manifest (`devlist` and `familyInfo`) over a temporary HTTP/HTTPS URL (Type 5/6) and map FSL rooms and lights to Home Assistant Areas and Devices automatically.
 3. **Focused Lighting Coverage:** Support the 10 matched FSL lighting device types across 4 BroadLink `dev_t` PIDs (`W`, `CW`, `RGB`, `RGBCW`).
 4. **Resilient Sessions:** Maintain reliable local UDP sessions via 15s heartbeats, sequence deduplication, and self-healing reconnection.
 
@@ -37,12 +37,12 @@
 |  |  - Sequence Ring-Buffer Deduplicator                        |  |
 |  +------------------------------+------------------------------+  |
 +---------------------------------|---------------------------------+
-                                  | Local LAN (UDP / HTTP GET)
+                                  | Local LAN UDP (+ Type 6 HTTP/HTTPS manifest fetch)
                                   v
 +-------------------------------------------------------------------+
 |            FSL Smart Gateway (BroadLink FASTCON BLE)              |
 |  - Listens on Configured UDP Port (e.g., 51000)                   |
-|  - Serves Single-Use Config JSON via Ephemeral HTTP Port          |
+|  - Issues Single-Use Config JSON URL (Type 5/6)                   |
 |  - Translates UDP Frames <-> BLE Mesh Radio Broadcasts            |
 +-------------------------------------------------------------------+
 ```

@@ -1,5 +1,6 @@
 """Tests for FSL catalog resolution, manifest sync, Area sync, and polling."""
 
+import ssl
 from unittest.mock import MagicMock, patch
 
 import aiohttp
@@ -12,6 +13,7 @@ from custom_components.ha_fsl_zhixing.const import (
     DOMAIN,
     HEARTBEAT_MAX_MISSED,
     MANIFEST_FETCH_MAX_RETRIES,
+    MSG_DEV_URL_REQ,
     POLL_CHUNK_COOLDOWN,
     SERVICE_RELOAD_DEVICES,
 )
@@ -156,7 +158,10 @@ async def test_type6_url_retry_success_and_exhaustion(
         wrap_http_request(build_http_response(manifest)),
     ]
 
-    with patch("custom_components.ha_fsl_zhixing.async_get_clientsession", return_value=mock_session):
+    with (
+        patch("custom_components.ha_fsl_zhixing.async_get_clientsession", return_value=mock_session),
+        patch("custom_components.ha_fsl_zhixing.coordinator.MANIFEST_FETCH_RETRY_DELAY", 0),
+    ):
         assert await hass.config_entries.async_setup(fsl_entry.entry_id)
         await hass.async_block_till_done()
 
@@ -164,15 +169,57 @@ async def test_type6_url_retry_success_and_exhaustion(
     assert mock_session.get.call_count == 3
     urls = [call.args[0] for call in mock_session.get.call_args_list]
     assert len(set(urls)) == 3
+    for call in mock_session.get.call_args_list:
+        assert call.kwargs["headers"] == {"Connection": "close"}
+        assert call.kwargs["timeout"].sock_connect is not None
+        assert call.kwargs["timeout"].sock_read is not None
 
     await hass.config_entries.async_unload(fsl_entry.entry_id)
     await hass.async_block_till_done()
 
     mock_session.get.side_effect = [TimeoutError()] * MANIFEST_FETCH_MAX_RETRIES
-    with patch("custom_components.ha_fsl_zhixing.async_get_clientsession", return_value=mock_session):
+    with (
+        patch("custom_components.ha_fsl_zhixing.async_get_clientsession", return_value=mock_session),
+        patch("custom_components.ha_fsl_zhixing.coordinator.MANIFEST_FETCH_RETRY_DELAY", 0),
+    ):
         assert await hass.config_entries.async_setup(fsl_entry.entry_id) is False
         await hass.async_block_till_done()
     assert fsl_entry.state is ConfigEntryState.SETUP_RETRY
+    assert "TimeoutError" in (fsl_entry.reason or "")
+
+
+@pytest.mark.usefixtures("register_fsl")
+async def test_type6_url_ssl_cert_mismatch_retries_unverified_same_url(
+    hass: HomeAssistant,
+    mock_gateway: MockUdpGateway,
+    mock_session: MagicMock,
+    fsl_entry: MockConfigEntry,
+) -> None:
+    """Retry the same unconsumed Type 6 HTTPS URL with ssl=False on cert mismatch."""
+    mock_gateway.url_factory = (
+        lambda seq: f"device-gateway-tp-35-dev.ibroadlink.com/query?authcode=secret_{seq}"
+    )
+    manifest = encode_manifest(make_sample_devlist())
+    cert_err = aiohttp.ClientConnectorCertificateError(
+        MagicMock(), ssl.SSLCertVerificationError(1, "hostname mismatch")
+    )
+    mock_session.get.side_effect = [
+        cert_err,
+        wrap_http_request(build_http_response(manifest)),
+    ]
+
+    with patch("custom_components.ha_fsl_zhixing.async_get_clientsession", return_value=mock_session):
+        assert await hass.config_entries.async_setup(fsl_entry.entry_id)
+        await hass.async_block_till_done()
+
+    assert fsl_entry.state is ConfigEntryState.LOADED
+    assert len(mock_gateway.received_by_type[MSG_DEV_URL_REQ]) == 1
+    assert mock_session.get.call_count == 2
+    first_call, second_call = mock_session.get.call_args_list
+    assert first_call.args[0] == second_call.args[0]
+    assert first_call.args[0].startswith("https://device-gateway-tp-35-dev.ibroadlink.com/")
+    assert "ssl" not in first_call.kwargs
+    assert second_call.kwargs["ssl"] is False
 
 
 async def test_rate_limited_type17_chunk_cooldown(
@@ -279,7 +326,10 @@ async def test_reload_devices_service(
         )
 
     mock_session.get.side_effect = [TimeoutError()] * MANIFEST_FETCH_MAX_RETRIES
-    with pytest.raises(HomeAssistantError, match="Failed to reload FSL devices"):
+    with (
+        patch("custom_components.ha_fsl_zhixing.coordinator.MANIFEST_FETCH_RETRY_DELAY", 0),
+        pytest.raises(HomeAssistantError, match="Failed to reload FSL devices"),
+    ):
         await hass.services.async_call(DOMAIN, SERVICE_RELOAD_DEVICES, blocking=True)
 
 

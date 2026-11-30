@@ -6,6 +6,7 @@ from contextlib import suppress
 from datetime import timedelta
 import json
 import logging
+import re
 import time
 from typing import Any
 
@@ -40,6 +41,10 @@ from .const import (
     DEFAULT_UDP_PORT,
     DOMAIN,
     MANIFEST_FETCH_MAX_RETRIES,
+    MANIFEST_FETCH_RETRY_DELAY,
+    MANIFEST_HTTP_CONNECT_TIMEOUT,
+    MANIFEST_HTTP_READ_TIMEOUT,
+    MANIFEST_HTTP_TIMEOUT,
     POLL_CHUNK_COOLDOWN,
     POLL_FAST_DELAY_MAX,
     POLL_FAST_MAX_DEVICES,
@@ -52,9 +57,19 @@ from .transport import (
     FSLTransportError,
     FSLUdpClient,
     build_status_trigger_payloads,
+    redact_url,
 )
 
 _LOGGER = logging.getLogger(__name__)
+_SENSITIVE_QUERY_RE = re.compile(r"(authcode=)[^&\s,'\"]+", re.IGNORECASE)
+
+
+def _format_error(err: Exception | None) -> str:
+    """Format an exception with its class name so empty messages remain visible."""
+    if err is None:
+        return "unknown error"
+    detail = _SENSITIVE_QUERY_RE.sub(r"\1<redacted>", str(err).strip())
+    return f"{type(err).__name__}: {detail}" if detail else type(err).__name__
 
 
 def _decode_b64_json(encoded: str) -> Any:
@@ -216,17 +231,54 @@ class FSLDataUpdateCoordinator(DataUpdateCoordinator[dict[int, FSLLightDevice]])
             raise UpdateFailed(f"Failed to poll FSL devices: {err}") from err
         return self.data
 
+    async def _async_download_manifest_url(self, url: str) -> Any:
+        """Download and parse JSON from a Type 6 URL, retrying without SSL verify on cert error."""
+        headers = {"Connection": "close"}
+        timeout = aiohttp.ClientTimeout(
+            total=MANIFEST_HTTP_TIMEOUT,
+            sock_connect=MANIFEST_HTTP_CONNECT_TIMEOUT,
+            sock_read=MANIFEST_HTTP_READ_TIMEOUT,
+        )
+        try:
+            async with self._session.get(
+                url,
+                headers=headers,
+                timeout=timeout,
+            ) as response:
+                response.raise_for_status()
+                return await response.json(content_type=None)
+        except aiohttp.ClientSSLError as err:
+            _LOGGER.debug(
+                "TLS verification failed for Type 6 manifest URL %s (%s); "
+                "retrying without SSL verification",
+                redact_url(url),
+                _format_error(err),
+            )
+            async with self._session.get(
+                url,
+                headers=headers,
+                ssl=False,
+                timeout=timeout,
+            ) as response:
+                response.raise_for_status()
+                return await response.json(content_type=None)
+
     async def _async_fetch_manifest_json(self) -> dict[str, Any]:
         """Request a single-use Type 6 URL and download its JSON, retrying up to 3x."""
         last_err: Exception | None = None
         for attempt in range(1, MANIFEST_FETCH_MAX_RETRIES + 1):
+            if attempt > 1:
+                await asyncio.sleep(MANIFEST_FETCH_RETRY_DELAY)
+            url: str | None = None
             try:
                 url = await self.client.async_get_device_url()
-                async with self._session.get(
-                    url, timeout=aiohttp.ClientTimeout(total=10)
-                ) as response:
-                    response.raise_for_status()
-                    payload = await response.json(content_type=None)
+                _LOGGER.debug(
+                    "Type 5/6 manifest fetch attempt %d/%d downloading %s",
+                    attempt,
+                    MANIFEST_FETCH_MAX_RETRIES,
+                    redact_url(url),
+                )
+                payload = await self._async_download_manifest_url(url)
             except (
                 FSLTransportError,
                 aiohttp.ClientError,
@@ -235,20 +287,36 @@ class FSLDataUpdateCoordinator(DataUpdateCoordinator[dict[int, FSLLightDevice]])
             ) as err:
                 last_err = err
                 _LOGGER.debug(
-                    "Type 5/6 manifest fetch attempt %d/%d failed: %s",
+                    "Type 5/6 manifest fetch attempt %d/%d failed (url=%s): %s",
                     attempt,
                     MANIFEST_FETCH_MAX_RETRIES,
-                    err,
+                    redact_url(url) if url else "<none>",
+                    _format_error(err),
                 )
                 continue
 
             if isinstance(payload, dict) and payload.get("status", 0) == 0:
                 return payload
-            last_err = FSLTransportError("Gateway returned invalid manifest payload")
+            status_val = (
+                payload.get("status")
+                if isinstance(payload, dict)
+                else type(payload).__name__
+            )
+            last_err = FSLTransportError(
+                f"Gateway returned invalid manifest payload (status={status_val})"
+            )
+            _LOGGER.debug(
+                "Type 5/6 manifest fetch attempt %d/%d failed (url=%s): %s",
+                attempt,
+                MANIFEST_FETCH_MAX_RETRIES,
+                redact_url(url),
+                _format_error(last_err),
+            )
 
         raise FSLTransportError(
-            f"Exhausted {MANIFEST_FETCH_MAX_RETRIES} attempts fetching manifest: {last_err}"
-        )
+            f"Exhausted {MANIFEST_FETCH_MAX_RETRIES} attempts fetching manifest: "
+            f"{_format_error(last_err)}"
+        ) from last_err
 
     async def async_sync_manifest(self) -> dict[int, FSLLightDevice]:
         """Fetch Type 5/6 manifest, sync areas & gateway, and update light inventory."""

@@ -25,10 +25,10 @@ from homeassistant.const import SERVICE_TURN_OFF, SERVICE_TURN_ON, STATE_OFF, ST
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import device_registry as dr
-from tests.common import MockConfigEntry  # noqa: TID251
 
 from .conftest import (
     GATEWAY_DID,
+    MockConfigEntry,
     MockUdpGateway,
     build_http_response,
     encode_manifest,
@@ -90,7 +90,7 @@ from .conftest import (
         ),
     ],
 )
-@pytest.mark.usefixtures("register_fsl", "mock_gateway")
+@pytest.mark.usefixtures("mock_gateway")
 async def test_all_10_lighting_types_register(
     hass: HomeAssistant,
     mock_session: MagicMock,
@@ -131,7 +131,9 @@ async def test_all_10_lighting_types_register(
     assert state is not None
     assert set(state.attributes[ATTR_SUPPORTED_COLOR_MODES]) == expected_modes
 
-    device = device_registry.async_get_device(identifiers={(DOMAIN, sdid)})
+    device = device_registry.async_get_device_by_identifier(
+        (DOMAIN, sdid), fsl_entry.entry_id
+    )
     assert device is not None
     assert device.model == expected_model
 

@@ -3,15 +3,44 @@
 import asyncio
 import base64
 from collections import defaultdict
-from collections.abc import AsyncGenerator, Callable
+from collections.abc import AsyncGenerator, Callable, Coroutine, Iterator, Mapping
+from contextlib import suppress
+import functools
+import inspect
 import json
+from pathlib import Path
 import struct
-from typing import Any
+from types import MappingProxyType
+from typing import Any, TypeVar
 from unittest.mock import AsyncMock, MagicMock, patch
+import uuid
 
 import aiohttp
-from custom_components import ha_fsl_zhixing
-from custom_components.ha_fsl_zhixing import config_flow, light
+import pytest
+
+from homeassistant import config_entries, loader
+from homeassistant.config_entries import (
+    SOURCE_RECONFIGURE,
+    SOURCE_USER,
+    ConfigEntry,
+    ConfigEntryState,
+    ConfigFlowResult,
+)
+from homeassistant.const import CONF_HOST, CONF_PORT
+from homeassistant.core import CoreState, HomeAssistant
+from homeassistant.helpers import (
+    area_registry as ar,
+    category_registry as cr,
+    device_registry as dr,
+    entity_registry as er,
+    floor_registry as fr,
+    frame,
+    issue_registry as ir,
+    label_registry as lr,
+    restore_state,
+    translation,
+)
+
 from custom_components.ha_fsl_zhixing.const import (
     CONF_CLIENT_MAC,
     CONF_GATEWAY_MAC,
@@ -32,16 +61,153 @@ from custom_components.ha_fsl_zhixing.const import (
     MSG_STATUS_TRIGGER_RESP,
 )
 from custom_components.ha_fsl_zhixing.transport import pack_frame, parse_mac_bytes, unpack_frame
-import pytest
 
-from homeassistant.const import CONF_HOST, CONF_PORT
-from homeassistant.core import HomeAssistant
-from tests.common import (  # noqa: TID251
-    MockConfigEntry,
-    MockModule,
-    mock_integration,
-    mock_platform,
-)
+_T = TypeVar("_T")
+
+
+class _AsyncRunnerHolder:
+    """Lazily create a per-test asyncio.Runner shared by async fixtures and tests."""
+
+    def __init__(self) -> None:
+        self._runner: asyncio.Runner | None = None
+
+    def run(self, coro: Coroutine[Any, Any, _T]) -> _T:
+        """Execute a coroutine on this test's dedicated event loop."""
+        if self._runner is None:
+            self._runner = asyncio.Runner()
+            self._runner.__enter__()
+        return self._runner.run(coro)
+
+    def close(self) -> None:
+        """Close the event loop if one was created for this test."""
+        if self._runner is not None:
+            self._runner.__exit__(None, None, None)
+            self._runner = None
+
+
+class _LocalAsyncioPlugin:
+    """Minimal asyncio runner for async fixtures/tests when pytest-asyncio is absent."""
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_fixture_setup(
+        self, fixturedef: pytest.FixtureDef[Any], request: pytest.FixtureRequest
+    ) -> None:
+        """Wrap async coroutine/generator fixtures so pytest runs them synchronously."""
+        orig_func = fixturedef.func
+        if inspect.isasyncgenfunction(orig_func):
+
+            @functools.wraps(orig_func)
+            def _sync_gen_wrapper(*args: Any, **kwargs: Any) -> Iterator[Any]:
+                holder: _AsyncRunnerHolder = kwargs.pop("_async_runner")
+                agen = orig_func(*args, **kwargs)
+                yielded = False
+                try:
+                    value = holder.run(agen.__anext__())
+                    yielded = True
+                    yield value
+                finally:
+
+                    async def _finish() -> None:
+                        try:
+                            if yielded:
+                                with suppress(StopAsyncIteration):
+                                    await agen.__anext__()
+                        finally:
+                            await agen.aclose()
+
+                    holder.run(_finish())
+
+            fixturedef.func = _sync_gen_wrapper
+            if "_async_runner" not in fixturedef.argnames:
+                fixturedef.argnames = ("_async_runner", *fixturedef.argnames)
+
+        elif inspect.iscoroutinefunction(orig_func):
+
+            @functools.wraps(orig_func)
+            def _sync_coro_wrapper(*args: Any, **kwargs: Any) -> Any:
+                holder: _AsyncRunnerHolder = kwargs.pop("_async_runner")
+                return holder.run(orig_func(*args, **kwargs))
+
+            fixturedef.func = _sync_coro_wrapper
+            if "_async_runner" not in fixturedef.argnames:
+                fixturedef.argnames = ("_async_runner", *fixturedef.argnames)
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_pyfunc_call(self, pyfuncitem: pytest.Function) -> bool | None:
+        """Execute async test functions on the test's shared event loop."""
+        if not inspect.iscoroutinefunction(pyfuncitem.obj):
+            return None
+        holder: _AsyncRunnerHolder = pyfuncitem._request.getfixturevalue(  # noqa: SLF001
+            "_async_runner"
+        )
+        testargs = {
+            arg: pyfuncitem.funcargs[arg]
+            for arg in pyfuncitem._fixtureinfo.argnames  # noqa: SLF001
+            if arg in pyfuncitem.funcargs
+        }
+        holder.run(pyfuncitem.obj(**testargs))
+        return True
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    """Register local asyncio support when pytest-asyncio is not installed."""
+    if not config.pluginmanager.hasplugin("asyncio"):
+        config.pluginmanager.register(_LocalAsyncioPlugin(), name="fsl_local_asyncio")
+
+
+@pytest.fixture(autouse=True)
+def _async_runner() -> Iterator[_AsyncRunnerHolder]:
+    """Provide a lazy per-test asyncio.Runner torn down after all other fixtures."""
+    holder = _AsyncRunnerHolder()
+    try:
+        yield holder
+    finally:
+        holder.close()
+
+
+class MockConfigEntry(ConfigEntry[Any]):
+    """Lightweight standalone ConfigEntry helper replacing HA core's tests.common."""
+
+    def __init__(
+        self,
+        *,
+        domain: str = DOMAIN,
+        data: Mapping[str, Any] | None = None,
+        options: Mapping[str, Any] | None = None,
+        version: int = 1,
+        minor_version: int = 1,
+        title: str = "Mock Title",
+        source: str = SOURCE_USER,
+        unique_id: str | None = None,
+        entry_id: str | None = None,
+        state: ConfigEntryState = ConfigEntryState.NOT_LOADED,
+    ) -> None:
+        """Initialize a test ConfigEntry with sensible defaults."""
+        super().__init__(
+            data=dict(data or {}),
+            discovery_keys=MappingProxyType({}),
+            domain=domain,
+            entry_id=entry_id or uuid.uuid4().hex,
+            minor_version=minor_version,
+            options=dict(options) if options is not None else None,
+            source=source,
+            state=state,
+            subentries_data=None,
+            title=title,
+            unique_id=unique_id,
+            version=version,
+        )
+
+    def add_to_hass(self, hass: HomeAssistant) -> None:
+        """Register this entry directly in hass.config_entries."""
+        hass.config_entries._entries[self.entry_id] = self  # noqa: SLF001
+
+    async def start_reconfigure_flow(self, hass: HomeAssistant) -> ConfigFlowResult:
+        """Start a reconfigure config flow for this entry."""
+        return await hass.config_entries.flow.async_init(
+            self.domain,
+            context={"source": SOURCE_RECONFIGURE, "entry_id": self.entry_id},
+        )
 
 GATEWAY_IP = "192.168.1.50"
 GATEWAY_MAC = "ec:0b:ae:a3:ea:15"
@@ -377,7 +543,59 @@ def wrap_http_request(mocked_response: MagicMock) -> MagicMock:
 
 
 @pytest.fixture
-def mock_gateway(hass: HomeAssistant) -> AsyncGenerator[MockUdpGateway]:
+async def hass(tmp_path: Path) -> AsyncGenerator[HomeAssistant]:
+    """Provide an isolated HomeAssistant instance with custom_components enabled."""
+    hass_instance = HomeAssistant(str(tmp_path))
+    hass_instance.config.skip_pip = True
+    loader.async_setup(hass_instance)
+    frame.async_setup(hass_instance)
+    hass_instance.config_entries = config_entries.ConfigEntries(hass_instance, {})
+    dr.async_setup(hass_instance)
+    translation.async_setup(hass_instance)
+
+    await loader.async_get_custom_components(hass_instance)
+    await asyncio.gather(
+        ar.async_load(hass_instance, load_empty=True),
+        cr.async_load(hass_instance, load_empty=True),
+        dr.async_load(hass_instance, load_empty=True),
+        er.async_load(hass_instance, load_empty=True),
+        fr.async_load(hass_instance, load_empty=True),
+        ir.async_load(hass_instance, load_empty=True),
+        lr.async_load(hass_instance, load_empty=True),
+        restore_state.async_load(hass_instance, load_empty=True),
+        hass_instance.config_entries.async_initialize(),
+    )
+    hass_instance.set_state(CoreState.running)
+
+    try:
+        yield hass_instance
+    finally:
+        for entry in list(hass_instance.config_entries.async_entries()):
+            if entry.state is ConfigEntryState.LOADED:
+                await hass_instance.config_entries.async_unload(entry.entry_id)
+        await hass_instance.async_stop(force=True)
+
+
+@pytest.fixture
+def area_registry(hass: HomeAssistant) -> ar.AreaRegistry:
+    """Return the Home Assistant area registry."""
+    return ar.async_get(hass)
+
+
+@pytest.fixture
+def device_registry(hass: HomeAssistant) -> dr.DeviceRegistry:
+    """Return the Home Assistant device registry."""
+    return dr.async_get(hass)
+
+
+@pytest.fixture
+def entity_registry(hass: HomeAssistant) -> er.EntityRegistry:
+    """Return the Home Assistant entity registry."""
+    return er.async_get(hass)
+
+
+@pytest.fixture
+def mock_gateway(hass: HomeAssistant) -> Iterator[MockUdpGateway]:
     """Patch loop.create_datagram_endpoint with an in-memory MockUdpGateway."""
     gateway = MockUdpGateway(hass.loop)
     with patch.object(
@@ -395,24 +613,6 @@ def mock_session() -> MagicMock:
     manifest = encode_manifest(make_sample_devlist())
     session.get.return_value = wrap_http_request(build_http_response(manifest))
     return session
-
-
-@pytest.fixture
-def register_fsl(hass: HomeAssistant) -> None:
-    """Register the FSL custom component and platforms with Home Assistant."""
-    mock_integration(
-        hass,
-        MockModule(
-            DOMAIN,
-            async_setup=ha_fsl_zhixing.async_setup,
-            async_setup_entry=ha_fsl_zhixing.async_setup_entry,
-            async_unload_entry=ha_fsl_zhixing.async_unload_entry,
-            async_migrate_entry=ha_fsl_zhixing.async_migrate_entry,
-        ),
-        built_in=False,
-    )
-    mock_platform(hass, "ha_fsl_zhixing.config_flow", config_flow, built_in=False)
-    mock_platform(hass, "ha_fsl_zhixing.light", light, built_in=False)
 
 
 @pytest.fixture
@@ -437,7 +637,6 @@ def fsl_entry(hass: HomeAssistant) -> MockConfigEntry:
 @pytest.fixture
 async def setup_fsl(
     hass: HomeAssistant,
-    register_fsl: None,
     mock_gateway: MockUdpGateway,
     mock_session: MagicMock,
     fsl_entry: MockConfigEntry,

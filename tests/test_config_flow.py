@@ -23,12 +23,10 @@ from homeassistant.config_entries import SOURCE_USER
 from homeassistant.const import CONF_CODE, CONF_HOST, CONF_PORT
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
-from tests.common import MockConfigEntry  # noqa: TID251
 
-from .conftest import GATEWAY_IP, GATEWAY_MAC, MockUdpGateway
+from .conftest import GATEWAY_IP, GATEWAY_MAC, MockConfigEntry, MockUdpGateway
 
 
-@pytest.mark.usefixtures("register_fsl")
 async def test_user_discovery_select_gateway(
     hass: HomeAssistant, mock_gateway: MockUdpGateway, mock_session: MagicMock
 ) -> None:
@@ -67,7 +65,6 @@ async def test_user_discovery_select_gateway(
     assert probe_payloads[2] == parse_mac_bytes(DEFAULT_CLIENT_MAC)
 
 
-@pytest.mark.usefixtures("register_fsl")
 async def test_user_discovery_manual_choice(
     hass: HomeAssistant, mock_gateway: MockUdpGateway, mock_session: MagicMock
 ) -> None:
@@ -107,7 +104,6 @@ async def test_user_discovery_manual_choice(
     }
 
 
-@pytest.mark.usefixtures("register_fsl")
 async def test_no_discovery_falls_back_to_manual(
     hass: HomeAssistant, mock_gateway: MockUdpGateway, mock_session: MagicMock
 ) -> None:
@@ -142,7 +138,7 @@ async def test_no_discovery_falls_back_to_manual(
     assert hb_payloads[1] == parse_mac_bytes(DEFAULT_CLIENT_MAC)
 
 
-@pytest.mark.usefixtures("register_fsl", "mock_gateway")
+@pytest.mark.usefixtures("mock_gateway")
 async def test_duplicate_mac_aborts_and_updates_ip(hass: HomeAssistant) -> None:
     """Abort duplicate gateway setup while updating changed IP address."""
     existing = MockConfigEntry(
@@ -171,7 +167,6 @@ async def test_duplicate_mac_aborts_and_updates_ip(hass: HomeAssistant) -> None:
     assert existing.data[CONF_HOST] == GATEWAY_IP
 
 
-@pytest.mark.usefixtures("register_fsl")
 @pytest.mark.parametrize(
     ("user_data", "drop_hb", "expected_field", "expected_error"),
     [
@@ -244,7 +239,6 @@ async def test_manual_form_errors_then_recover(
     assert result["type"] is FlowResultType.CREATE_ENTRY
 
 
-@pytest.mark.usefixtures("register_fsl")
 async def test_discovery_step_connect_error_and_unexpected(
     hass: HomeAssistant, mock_gateway: MockUdpGateway
 ) -> None:
@@ -276,7 +270,6 @@ async def test_discovery_step_connect_error_and_unexpected(
         assert result["errors"] == {"base": "unknown"}
 
 
-@pytest.mark.usefixtures("register_fsl")
 async def test_reconfigure_flow_success_and_mismatch(
     hass: HomeAssistant,
     mock_gateway: MockUdpGateway,

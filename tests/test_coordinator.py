@@ -28,11 +28,11 @@ from homeassistant.helpers import (
     device_registry as dr,
     entity_registry as er,
 )
-from tests.common import MockConfigEntry  # noqa: TID251
 
 from .conftest import (
     GATEWAY_DID,
     GATEWAY_MAC,
+    MockConfigEntry,
     MockUdpGateway,
     build_http_response,
     encode_manifest,
@@ -118,7 +118,9 @@ async def test_gateway_and_area_sync(
     assert area_registry.async_get_area_by_name("Bedroom") is not None
     assert area_registry.async_get_area_by_name("Whole House") is None
 
-    gw_device = device_registry.async_get_device(identifiers={(DOMAIN, GATEWAY_MAC)})
+    gw_device = device_registry.async_get_device_by_identifier(
+        (DOMAIN, GATEWAY_MAC), setup_fsl.entry_id
+    )
     assert gw_device is not None
     assert gw_device.manufacturer == "FSL"
     assert gw_device.model == "Gateway (325)"
@@ -137,7 +139,6 @@ async def test_gateway_and_area_sync(
     assert hass.states.get("light.living_room_out_of_scope_radar") is None
 
 
-@pytest.mark.usefixtures("register_fsl")
 async def test_type6_url_retry_success_and_exhaustion(
     hass: HomeAssistant,
     mock_gateway: MockUdpGateway,
@@ -188,7 +189,6 @@ async def test_type6_url_retry_success_and_exhaustion(
     assert "TimeoutError" in (fsl_entry.reason or "")
 
 
-@pytest.mark.usefixtures("register_fsl")
 async def test_type6_url_ssl_cert_mismatch_retries_unverified_same_url(
     hass: HomeAssistant,
     mock_gateway: MockUdpGateway,

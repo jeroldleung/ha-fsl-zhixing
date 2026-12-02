@@ -1,6 +1,6 @@
 # Manifest & Area Synchronization
 
-Capability: fetch gateway topology metadata, decode device/room lists, and synchronize Home Assistant Areas and device inventory.
+Capability: fetch gateway topology metadata, decode device/room/scene lists, and synchronize Home Assistant Areas, device inventory, and scene entities.
 
 ## Sync Flow (Type 5 / Type 6)
 
@@ -9,9 +9,9 @@ Triggered on initial connection and manually via the `fsl.reload_devices` servic
 1. Send **Type 5** over UDP to request the gateway configuration URL.
 2. Receive **Type 6** containing a single-use ephemeral HTTP/HTTPS URL (either a local gateway endpoint or a BroadLink cloud endpoint).
 3. Immediately perform an HTTP/HTTPS `GET` to download the JSON manifest.
-4. Base64-decode `devlist` and `familyInfo` from the manifest payload.
+4. Base64-decode `devlist`, `familyInfo`, and `scenelist` from the manifest payload.
 5. Map `roomlist` entries in `familyInfo` to Home Assistant **Areas**.
-6. Register/update the parent gateway and supported lighting sub-devices (see [device-catalog.md](./device-catalog.md) and [brand.md](./brand.md)).
+6. Register/update the parent gateway, supported lighting sub-devices, and room/home scene entities (see [device-catalog.md](./device-catalog.md), [brand.md](./brand.md), and [scene.md](./scene.md)).
 
 ## Edge Case: Single-Use Config URL Expiration & TLS Certificate Mismatch
 

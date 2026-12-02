@@ -9,6 +9,7 @@ from custom_components.ha_fsl_zhixing.const import (
     DISCOVERY_BROADCAST_ADDR,
     HEARTBEAT_MAX_MISSED,
     MSG_PROBE_REQ,
+    MSG_SCENE_CTRL_REQ,
     MSG_SHORT_CTRL_REQ,
     SEQ_DEDUP_CACHE_SIZE,
 )
@@ -18,6 +19,7 @@ from custom_components.ha_fsl_zhixing.transport import (
     FSLUdpClient,
     async_discover_gateways,
     build_status_trigger_payloads,
+    encode_scene_id,
     format_mac_bytes,
     pack_frame,
     parse_mac_bytes,
@@ -347,3 +349,31 @@ def test_redact_url_strips_query_and_fragment() -> None:
         )
         == "https://device-gateway-tp-35-dev.ibroadlink.com/dev2cloud/privatedata/v1/querybyauthcode?<redacted>"
     )
+
+
+def test_encode_scene_id() -> None:
+    """Encode 24-bit Scene IDs into 3-byte Big-Endian Type 11 payloads."""
+    assert encode_scene_id(1) == bytes.fromhex("00 00 01")
+    assert encode_scene_id(0x010002) == bytes.fromhex("01 00 02")
+    with pytest.raises(ValueError, match="0..0xFFFFFF"):
+        encode_scene_id(-1)
+    with pytest.raises(ValueError, match="0..0xFFFFFF"):
+        encode_scene_id(0x1000000)
+
+
+async def test_activate_scene_sends_type11_and_handles_timeout(
+    hass: HomeAssistant, mock_gateway: MockUdpGateway
+) -> None:
+    """Send 3-byte Big-Endian Type 11 scene frame and await Type 12 ACK."""
+    client = FSLUdpClient(hass.loop, GATEWAY_IP, DEFAULT_UDP_PORT)
+    await client.async_connect()
+    try:
+        await client.async_activate_scene(0x010001, timeout=0.1)
+        assert mock_gateway.scene_commands == [0x010001]
+        assert mock_gateway.received_by_type[MSG_SCENE_CTRL_REQ][-1][1] == b"\x01\x00\x01"
+
+        mock_gateway.drop_scene = True
+        with pytest.raises(FSLTimeoutError):
+            await client.async_activate_scene(0x000002, timeout=0.01)
+    finally:
+        await client.async_close()

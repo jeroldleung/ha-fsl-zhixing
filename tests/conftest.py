@@ -55,6 +55,8 @@ from custom_components.ha_fsl_zhixing.const import (
     MSG_HEARTBEAT_RESP,
     MSG_PROBE_REQ,
     MSG_PROBE_RESP,
+    MSG_SCENE_CTRL_REQ,
+    MSG_SCENE_CTRL_RESP,
     MSG_SHORT_CTRL_REQ,
     MSG_SHORT_CTRL_RESP,
     MSG_STATUS_TRIGGER_REQ,
@@ -229,22 +231,111 @@ def make_telemetry_chunk(short_addr: int, dev_payload: bytes) -> bytes:
     return bytes([len(chunk)]) + chunk
 
 
+def make_sample_scenelist() -> list[dict[str, Any]]:
+    """Build sample Whole House and room-scoped scenes including ALL ON / ALL OFF."""
+    return [
+        {
+            "moduleid": "1",
+            "name": "Turn All On",
+            "image": "icon_scene_all_on",
+            "room": "Whole House",
+            "roomId": 0,
+            "ignoreflag": False,
+            "moduledev": [],
+        },
+        {
+            "moduleid": "2",
+            "name": "Turn All Off",
+            "image": "icon_scene_all_off",
+            "room": "Whole House",
+            "roomId": 0,
+            "ignoreflag": False,
+            "moduledev": [],
+        },
+        {
+            "moduleid": "65537",
+            "name": "Turn All On",
+            "image": "icon_scene_all_on",
+            "room": "Living Room",
+            "roomId": 1,
+            "ignoreflag": False,
+            "moduledev": [
+                {"did": GATEWAY_DID, "sdid": "sdid_332", "content": "{}"},
+                {"did": GATEWAY_DID, "sdid": "sdid_301", "content": "{}"},
+            ],
+        },
+        {
+            "moduleid": "65538",
+            "name": "Turn All Off",
+            "image": "icon_scene_all_off",
+            "room": "Living Room",
+            "roomId": 1,
+            "ignoreflag": False,
+            "moduledev": [
+                {"did": GATEWAY_DID, "sdid": "sdid_332", "content": "{}"},
+                {"did": GATEWAY_DID, "sdid": "sdid_301", "content": "{}"},
+            ],
+        },
+        {
+            "moduleid": "65539",
+            "name": "Cozy",
+            "image": "icon_scene_cozy",
+            "room": "Living Room",
+            "roomId": 1,
+            "ignoreflag": False,
+            "moduledev": [
+                {"did": GATEWAY_DID, "sdid": "sdid_301", "content": "{}"},
+            ],
+        },
+        {
+            "moduleid": "131073",
+            "name": "全开",
+            "image": "",
+            "room": "Bedroom",
+            "roomId": 2,
+            "ignoreflag": False,
+            "moduledev": [],
+        },
+        {
+            "moduleid": "131074",
+            "name": "全关",
+            "image": "",
+            "room": "Bedroom",
+            "roomId": 2,
+            "ignoreflag": False,
+            "moduledev": [],
+        },
+        {
+            "moduleid": "131075",
+            "name": "Ignored Scene",
+            "image": "icon_scene_custom",
+            "room": "Bedroom",
+            "roomId": 2,
+            "ignoreflag": True,
+            "moduledev": [],
+        },
+    ]
+
+
 def encode_manifest(
     devlist: list[dict[str, Any]],
     roomlist: list[dict[str, Any]] | None = None,
+    scenelist: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Encode devlist and familyInfo into the Type 6 gateway JSON manifest format."""
+    """Encode devlist, familyInfo, and scenelist into the Type 6 gateway JSON manifest."""
     rooms = roomlist if roomlist is not None else [
         {"roomId": 0, "roomName": "Whole House"},
         {"roomId": 1, "roomName": "Living Room"},
         {"roomId": 2, "roomName": "Bedroom"},
     ]
+    scenes = scenelist if scenelist is not None else make_sample_scenelist()
     dev_b64 = base64.b64encode(json.dumps(devlist).encode("utf-8")).decode("ascii")
     family_b64 = base64.b64encode(
         json.dumps({"name": "Test Home", "roomlist": rooms, "updateTime": 1}).encode(
             "utf-8"
         )
     ).decode("ascii")
+    scene_b64 = base64.b64encode(json.dumps(scenes).encode("utf-8")).decode("ascii")
     return {
         "status": 0,
         "data": [
@@ -253,6 +344,7 @@ def encode_manifest(
                 "dataList": [
                     {"mtag": "devlist", "data": dev_b64},
                     {"mtag": "familyInfo", "data": family_b64},
+                    {"mtag": "scenelist", "data": scene_b64},
                 ],
             }
         ],
@@ -430,6 +522,7 @@ class MockUdpGateway:
         self.sent_frames: list[tuple[bytes, tuple[str, int]]] = []
         self.received_by_type: dict[int, list[tuple[int, bytes]]] = defaultdict(list)
         self.control_commands: list[tuple[int, bytes]] = []
+        self.scene_commands: list[int] = []
         self.status_triggers: list[tuple[int, int, bytes]] = []
         self.telemetry_acks: list[int] = []
         self.telemetry_ack_addrs: list[tuple[str, int]] = []
@@ -439,6 +532,7 @@ class MockUdpGateway:
         self.drop_all_heartbeats = False
         self.drop_url_requests = False
         self.drop_control = False
+        self.drop_scene = False
         self.drop_status_trigger = False
         self.url_factory: Callable[[int], str] = lambda seq: f"{MANIFEST_URL}?seq={seq}"
 
@@ -494,6 +588,11 @@ class MockUdpGateway:
             self.control_commands.append((short_addr, payload[2:]))
             if not self.drop_control:
                 self._reply(protocol, pack_frame(MSG_SHORT_CTRL_RESP, seq))
+        elif msg_type == MSG_SCENE_CTRL_REQ:
+            scene_id = int.from_bytes(payload[:3], "big")
+            self.scene_commands.append(scene_id)
+            if not self.drop_scene:
+                self._reply(protocol, pack_frame(MSG_SCENE_CTRL_RESP, seq))
         elif msg_type == MSG_STATUS_TRIGGER_REQ:
             delay_max, start_addr = struct.unpack_from(">BH", payload, 0)
             self.status_triggers.append((delay_max, start_addr, payload[3:]))

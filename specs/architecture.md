@@ -6,8 +6,8 @@
 
 ## Core Objectives
 
-1. **Zero-Cloud Control:** Execute all single-light control commands locally over UDP.
-2. **Automatic Topology & Area Discovery:** Fetch the gateway manifest (`devlist` and `familyInfo`) over a temporary HTTP/HTTPS URL (Type 5/6) and map FSL rooms and lights to Home Assistant Areas and Devices automatically.
+1. **Zero-Cloud Control:** Execute all single-light (`Type 9/10`) and scene (`Type 11/12`) control commands locally over UDP.
+2. **Automatic Topology, Scene & Area Discovery:** Fetch the gateway manifest (`devlist`, `familyInfo`, and `scenelist`) over a temporary HTTP/HTTPS URL (Type 5/6) and map FSL rooms, lights, and scenes to Home Assistant Areas, Devices, and Entities automatically.
 3. **Focused Lighting Coverage:** Support the 10 matched FSL lighting device types across 4 BroadLink `dev_t` PIDs (`W`, `CW`, `RGB`, `RGBCW`).
 4. **Resilient Sessions:** Maintain reliable local UDP sessions via 15s heartbeats, sequence deduplication, and self-healing reconnection.
 
@@ -19,13 +19,14 @@
 |  +-------------+  +---------------+  +-------------------------+  |
 |  | Config Flow |  | Area & Device |  |    Entity Platforms     |  |
 |  |   ("FSL")   |  |   Registry    |  | - light (Primary)       |  |
+|  |             |  |               |  | - scene (Type 11/12)    |  |
 |  +------+------+  +-------+-------+  +------------+------------+  |
 |         |                 |                       |               |
 |         v                 v                       v               |
 |  +-------------------------------------------------------------+  |
 |  |                 FSL DataUpdateCoordinator                   |  |
-|  |  - Lighting PID / type_no / dev_version Resolver            |  |
-|  |  - State Cache & Optimistic Updates                         |  |
+|  |  - Lighting PID / type_no / dev_version & Scene Resolver    |  |
+|  |  - State Cache, Optimistic Updates & ALL ON/OFF Coalescer   |  |
 |  |  - Rate-Limited Polling Scheduler (Type 17)                 |  |
 |  |  - Async Telemetry Dispatcher (Type 15 -> Type 16 ACK)      |  |
 |  +------------------------------+------------------------------+  |

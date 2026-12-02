@@ -6,7 +6,7 @@ from typing import Any
 
 from homeassistant.components.light import ColorMode
 
-from .const import MAX_KELVIN, MIN_KELVIN
+from .const import MAX_KELVIN, MIN_KELVIN, SCENE_KIND_ALL_OFF, SCENE_KIND_ALL_ON
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +66,51 @@ class FSLLightState:
     color_temp_kelvin: int | None = None
     rgb_color: tuple[int, int, int] | None = None
     color_mode: ColorMode | None = None
+
+
+@dataclass(slots=True)
+class FSLScene:
+    """Runtime descriptor for an FSL gateway scene."""
+
+    scene_id: int
+    module_id: str
+    name: str
+    room_id: int
+    room_name: str
+    image: str
+    ignore_flag: bool
+    device_sdids: tuple[str, ...] = ()
+    kind: str | None = None
+
+
+_ALL_ON_SCENE_NAMES: frozenset[str] = frozenset(
+    {
+        "all on",
+        "turn all on",
+        "all lights on",
+        "turn all lights on",
+        "全开",
+        "灯光全开",
+        "一键全开",
+        "全部打开",
+        "灯全开",
+        "全部开灯",
+    }
+)
+_ALL_OFF_SCENE_NAMES: frozenset[str] = frozenset(
+    {
+        "all off",
+        "turn all off",
+        "all lights off",
+        "turn all lights off",
+        "全关",
+        "灯光全关",
+        "一键全关",
+        "全部关闭",
+        "灯全关",
+        "全部关灯",
+    }
+)
 
 
 GATEWAY_SPECS_BY_DEV_T: dict[int, tuple[int, str]] = {
@@ -396,6 +441,82 @@ def parse_gateway_device(
         )
 
     return FSLGatewayInfo(mac=gateway_mac, ip=host, port=port)
+
+
+def classify_power_scene(name: str, image: str = "") -> str | None:
+    """Classify a scene as ALL ON, ALL OFF, or None from image tag and name."""
+    normalized_image = image.strip().lower().replace("-", "_")
+    if "all_on" in normalized_image or "allon" in normalized_image:
+        return SCENE_KIND_ALL_ON
+    if "all_off" in normalized_image or "alloff" in normalized_image:
+        return SCENE_KIND_ALL_OFF
+
+    normalized_name = " ".join(name.strip().lower().split())
+    if normalized_name in _ALL_ON_SCENE_NAMES:
+        return SCENE_KIND_ALL_ON
+    if normalized_name in _ALL_OFF_SCENE_NAMES:
+        return SCENE_KIND_ALL_OFF
+    return None
+
+
+def encode_manifest_scene_id(raw_module_id: int, room_id: int) -> int | None:
+    """Compute the 24-bit Big-Endian Type 11 Scene ID from manifest moduleid and roomId."""
+    if raw_module_id <= 0 or raw_module_id > 0xFFFFFF:
+        return None
+    if raw_module_id <= 0xFF and room_id > 0:
+        scene_id = ((room_id & 0xFF) << 16) | raw_module_id
+    else:
+        scene_id = raw_module_id
+    return scene_id if 0 < scene_id <= 0xFFFFFF else None
+
+
+def parse_scene(
+    raw_scene: dict[str, Any],
+    room_map: dict[int, str],
+    *,
+    filter_ignored: bool = True,
+) -> FSLScene | None:
+    """Parse a raw scenelist entry into an FSLScene."""
+    if not isinstance(raw_scene, dict):
+        return None
+
+    ignore_flag = bool(raw_scene.get("ignoreflag", False))
+    if filter_ignored and ignore_flag:
+        return None
+
+    raw_module_id = _coerce_int(raw_scene.get("moduleid"))
+    if raw_module_id is None:
+        return None
+
+    room_id = _coerce_int(raw_scene.get("roomId")) or 0
+    scene_id = encode_manifest_scene_id(raw_module_id, room_id)
+    if scene_id is None:
+        return None
+
+    room_name = str(raw_scene.get("room") or room_map.get(room_id) or "").strip()
+    name = str(raw_scene.get("name") or f"Scene {scene_id}").strip()
+    image = str(raw_scene.get("image") or "").strip()
+
+    device_sdids: list[str] = []
+    module_devs = raw_scene.get("moduledev")
+    if isinstance(module_devs, list):
+        for dev in module_devs:
+            if isinstance(dev, dict):
+                sdid = _coerce_str(dev.get("sdid"))
+                if sdid:
+                    device_sdids.append(sdid)
+
+    return FSLScene(
+        scene_id=scene_id,
+        module_id=str(raw_scene.get("moduleid")).strip(),
+        name=name,
+        room_id=room_id,
+        room_name=room_name,
+        image=image,
+        ignore_flag=ignore_flag,
+        device_sdids=tuple(device_sdids),
+        kind=classify_power_scene(name, image),
+    )
 
 
 def ha_brightness_to_bl(brightness: int) -> int:

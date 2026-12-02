@@ -49,3 +49,7 @@ When `transition` is provided on `light.turn_on` or `light.turn_off` (and enable
 
 - **Risk:** Real FSL/BroadLink lights can report an ON state in Type 15 telemetry with Bit 7 = `0` and non-zero brightness (`0x01–0x7F`, e.g., `0x7F` for 100% ON), whereas checking only `bool(byte0 & 0x80)` misreports them as OFF.
 - **Mitigation:** Decode power state as `is_on = bool(byte0 & 0x80) or (byte0 & 0x7F) > 0` (`0x00` is OFF; `0x80` is ON restoring cached brightness).
+
+## ALL ON / ALL OFF Scene Coalescing
+
+Plain multi-light `light.turn_on` / `light.turn_off` calls (without brightness, color temperature, RGB, or transition overrides) targeting all lights in a room or the whole house are coalesced into a single **Type 11** gateway `ALL ON` / `ALL OFF` scene command instead of individual Type 9/10 unicast commands (see [scene.md](./scene.md)).

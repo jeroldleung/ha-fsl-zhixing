@@ -3,6 +3,7 @@
 import asyncio
 import base64
 from contextlib import suppress
+from dataclasses import dataclass
 from datetime import timedelta
 import json
 import logging
@@ -24,9 +25,11 @@ from .catalog import (
     FSLGatewayInfo,
     FSLLightDevice,
     FSLLightState,
+    FSLScene,
     decode_light_state,
     parse_gateway_device,
     parse_light_device,
+    parse_scene,
 )
 from .const import (
     CONF_CLIENT_MAC,
@@ -52,6 +55,9 @@ from .const import (
     POLL_ROUND2_WAIT,
     POLL_SINGLE_DELAY_MAX,
     POLL_SWEEP_DELAY_MAX,
+    SCENE_KIND_ALL_OFF,
+    SCENE_KIND_ALL_ON,
+    SCENE_STATUS_POLL_DELAY,
 )
 from .transport import (
     FSLTransportError,
@@ -105,8 +111,17 @@ def _merge_light_state(
     )
 
 
+@dataclass(slots=True)
+class _PowerBatchItem:
+    """Single pending light power request awaiting batch scene coalescing."""
+
+    short_addr: int
+    payload: bytes
+    future: asyncio.Future[None]
+
+
 class FSLDataUpdateCoordinator(DataUpdateCoordinator[dict[int, FSLLightDevice]]):
-    """Coordinate local UDP transport, manifest sync, and Type 15/17 states."""
+    """Coordinate local UDP transport, manifest/scene sync, and Type 15/17 states."""
 
     def __init__(
         self,
@@ -144,6 +159,9 @@ class FSLDataUpdateCoordinator(DataUpdateCoordinator[dict[int, FSLLightDevice]])
 
         self.data: dict[int, FSLLightDevice] = {}
         self.states: dict[int, FSLLightState] = {}
+        self.scenes: dict[int, FSLScene] = {}
+        self._all_on_scenes: dict[int, FSLScene] = {}
+        self._all_off_scenes: dict[int, FSLScene] = {}
         self.gateway = FSLGatewayInfo(
             mac=self.gateway_mac,
             ip=self.host,
@@ -153,6 +171,9 @@ class FSLDataUpdateCoordinator(DataUpdateCoordinator[dict[int, FSLLightDevice]])
         self._poll_lock = asyncio.Lock()
         self._recovery_task: asyncio.Task[None] | None = None
         self._poll_followup_task: asyncio.Task[None] | None = None
+        self._scene_poll_task: asyncio.Task[None] | None = None
+        self._power_batches: dict[tuple[str, bool], list[_PowerBatchItem]] = {}
+        self._power_batch_tasks: set[asyncio.Task[None]] = set()
         self._active_poll_responded: set[int] | None = None
         self._active_poll_event: asyncio.Event | None = None
 
@@ -211,7 +232,18 @@ class FSLDataUpdateCoordinator(DataUpdateCoordinator[dict[int, FSLLightDevice]])
 
     async def async_shutdown(self) -> None:
         """Cancel background tasks and close the UDP client."""
-        for task_attr in ("_recovery_task", "_poll_followup_task"):
+        for key, items in list(self._power_batches.items()):
+            self._power_batches.pop(key, None)
+            for item in items:
+                if not item.future.done():
+                    item.future.cancel()
+        for batch_task in list(self._power_batch_tasks):
+            batch_task.cancel()
+            with suppress(asyncio.CancelledError):
+                await batch_task
+        self._power_batch_tasks.clear()
+
+        for task_attr in ("_recovery_task", "_poll_followup_task", "_scene_poll_task"):
             task: asyncio.Task[None] | None = getattr(self, task_attr)
             if task is not None:
                 task.cancel()
@@ -351,6 +383,15 @@ class FSLDataUpdateCoordinator(DataUpdateCoordinator[dict[int, FSLLightDevice]])
             if isinstance(decoded_family, dict):
                 family_info = decoded_family
 
+        raw_scenelist: list[dict[str, Any]] = []
+        if "scenelist" in tags:
+            try:
+                decoded_scenes = _decode_b64_json(tags["scenelist"])
+            except (ValueError, UnicodeDecodeError) as err:
+                raise FSLTransportError(f"Invalid scenelist encoding: {err}") from err
+            if isinstance(decoded_scenes, list):
+                raw_scenelist = [s for s in decoded_scenes if isinstance(s, dict)]
+
         room_map = self._sync_areas(family_info)
 
         gateway_mac = self.gateway_mac or self.client.gateway_mac or ""
@@ -370,6 +411,20 @@ class FSLDataUpdateCoordinator(DataUpdateCoordinator[dict[int, FSLLightDevice]])
             if light is not None:
                 devices[light.short_addr] = light
 
+        scenes: dict[int, FSLScene] = {}
+        area_reg = ar.async_get(self.hass)
+        for raw_scene in raw_scenelist:
+            scene = parse_scene(
+                raw_scene, room_map, filter_ignored=self.filter_ignored
+            )
+            if scene is not None:
+                scenes[scene.scene_id] = scene
+                if scene.room_id != 0 and scene.room_name:
+                    area_reg.async_get_or_create(scene.room_name)
+
+        self.scenes = scenes
+        self._rebuild_power_scene_index()
+
         self.states = {
             short_addr: state
             for short_addr, state in self.states.items()
@@ -377,6 +432,25 @@ class FSLDataUpdateCoordinator(DataUpdateCoordinator[dict[int, FSLLightDevice]])
         }
         self.async_set_updated_data(devices)
         return devices
+
+    def _rebuild_power_scene_index(self) -> None:
+        """Index room-scoped and Whole House ALL ON / ALL OFF scenes by room_id."""
+        all_on: dict[int, FSLScene] = {}
+        all_off: dict[int, FSLScene] = {}
+
+        def _priority(scene: FSLScene) -> tuple[int, int]:
+            img = scene.image.lower().replace("-", "_")
+            has_icon = "all_on" in img or "allon" in img or "all_off" in img or "alloff" in img
+            return (0 if has_icon else 1, scene.scene_id)
+
+        for scene in sorted(self.scenes.values(), key=_priority):
+            if scene.kind == SCENE_KIND_ALL_ON and scene.room_id not in all_on:
+                all_on[scene.room_id] = scene
+            elif scene.kind == SCENE_KIND_ALL_OFF and scene.room_id not in all_off:
+                all_off[scene.room_id] = scene
+
+        self._all_on_scenes = all_on
+        self._all_off_scenes = all_off
 
     def _sync_areas(self, family_info: dict[str, Any]) -> dict[int, str]:
         """Synchronize FSL rooms to Home Assistant Areas and return id->name map."""
@@ -545,6 +619,233 @@ class FSLDataUpdateCoordinator(DataUpdateCoordinator[dict[int, FSLLightDevice]])
             raise HomeAssistantError(
                 f"Failed to send command to FSL light {short_addr}: {err}"
             ) from err
+
+    def _scene_target_short_addrs(self, scene: FSLScene | None) -> list[int]:
+        """Return the light short addresses affected by a gateway scene."""
+        if scene is None:
+            return []
+        if scene.room_id == 0:
+            return sorted(self.data)
+
+        targets = {
+            short_addr
+            for short_addr, device in self.data.items()
+            if device.room_id == scene.room_id
+        }
+        if scene.device_sdids:
+            sdid_set = set(scene.device_sdids)
+            for short_addr, device in self.data.items():
+                if device.sdid in sdid_set or str(short_addr) in sdid_set:
+                    targets.add(short_addr)
+        return sorted(targets)
+
+    def _schedule_scene_status_poll(self, target_addrs: list[int]) -> None:
+        """Schedule a short delayed Type 17 poll to sync light states after a scene."""
+        if not target_addrs:
+            return
+        if self._scene_poll_task is not None and not self._scene_poll_task.done():
+            self._scene_poll_task.cancel()
+        self._scene_poll_task = self.hass.async_create_background_task(
+            self._async_delayed_scene_poll(target_addrs),
+            name=f"{DOMAIN}_scene_status_poll",
+        )
+
+    async def _async_delayed_scene_poll(self, target_addrs: list[int]) -> None:
+        """Wait briefly for BLE mesh scene actuation, then trigger a Type 17 poll."""
+        if SCENE_STATUS_POLL_DELAY > 0:
+            await asyncio.sleep(SCENE_STATUS_POLL_DELAY)
+        try:
+            await self.async_poll_device_statuses(target_addrs, schedule_retry=True)
+        except FSLTransportError as err:
+            _LOGGER.debug("Post-scene Type 17 status poll failed: %s", err)
+
+    async def async_activate_scene(
+        self,
+        scene_id: int,
+        *,
+        update_optimistic: bool = True,
+        schedule_poll: bool = True,
+    ) -> None:
+        """Send a Type 11 scene command, update optimistic power state, and sync."""
+        scene = self.scenes.get(scene_id)
+        scene_label = scene.name if scene is not None else f"0x{scene_id:06x}"
+        try:
+            await self.client.async_activate_scene(scene_id)
+        except FSLTransportError as err:
+            raise HomeAssistantError(
+                f"Failed to activate FSL scene {scene_label}: {err}"
+            ) from err
+
+        target_addrs = self._scene_target_short_addrs(scene)
+        if (
+            update_optimistic
+            and scene is not None
+            and scene.kind in (SCENE_KIND_ALL_ON, SCENE_KIND_ALL_OFF)
+            and target_addrs
+        ):
+            is_on = scene.kind == SCENE_KIND_ALL_ON
+            for short_addr in target_addrs:
+                self.update_optimistic_state(short_addr, is_on=is_on)
+            self.async_update_listeners()
+
+        if schedule_poll and target_addrs:
+            self._schedule_scene_status_poll(target_addrs)
+
+    async def async_control_light_power(
+        self,
+        short_addr: int,
+        *,
+        is_on: bool,
+        payload: bytes,
+        context_id: str | None = None,
+    ) -> None:
+        """Control light power, coalescing room/home ALL ON/OFF calls to Type 11 scenes."""
+        scene_map = self._all_on_scenes if is_on else self._all_off_scenes
+        if not context_id or not scene_map:
+            await self.async_control_light(short_addr, payload)
+            return
+
+        key = (context_id, is_on)
+        future: asyncio.Future[None] = self.hass.loop.create_future()
+        item = _PowerBatchItem(short_addr=short_addr, payload=payload, future=future)
+        batch = self._power_batches.get(key)
+        if batch is None:
+            self._power_batches[key] = [item]
+            self.hass.loop.call_soon(self._schedule_power_batch_flush, key)
+        else:
+            batch.append(item)
+
+        await future
+
+    @callback
+    def _schedule_power_batch_flush(self, key: tuple[str, bool]) -> None:
+        """Flush a coalesced power batch on the next event-loop turn."""
+        if key not in self._power_batches:
+            return
+        task = self.hass.async_create_task(
+            self._async_flush_power_batch(key),
+            name=f"{DOMAIN}_power_batch_flush",
+        )
+        self._power_batch_tasks.add(task)
+        task.add_done_callback(self._power_batch_tasks.discard)
+
+    async def _async_flush_power_batch(self, key: tuple[str, bool]) -> None:
+        """Match coalesced light power calls to Type 11 ALL ON/OFF scenes or Type 9."""
+        items = self._power_batches.pop(key, None)
+        if not items:
+            return
+
+        _, is_on = key
+        scene_map = self._all_on_scenes if is_on else self._all_off_scenes
+        items_by_addr: dict[int, list[_PowerBatchItem]] = {}
+        for item in items:
+            items_by_addr.setdefault(item.short_addr, []).append(item)
+
+        requested_addrs = set(items_by_addr)
+        remaining_addrs = set(requested_addrs)
+        all_addrs = set(self.data)
+        matched_scenes: list[tuple[FSLScene, set[int]]] = []
+
+        def _all_known_off(addrs: set[int]) -> bool:
+            return all(
+                (state := self.states.get(addr)) is not None and state.is_on is False
+                for addr in addrs
+            )
+
+        # 1. Exact Whole House match (room_id == 0).
+        if 0 in scene_map and len(all_addrs) >= 2 and requested_addrs >= all_addrs:
+            matched_scenes.append((scene_map[0], set(remaining_addrs)))
+            remaining_addrs.clear()
+        else:
+            # 2. Per-room matches (room_id > 0).
+            room_lights: dict[int, set[int]] = {}
+            for addr, dev in self.data.items():
+                if dev.room_id > 0:
+                    room_lights.setdefault(dev.room_id, set()).add(addr)
+
+            for room_id in sorted(room_lights):
+                scene = scene_map.get(room_id)
+                if scene is None:
+                    continue
+                room_addrs = room_lights[room_id]
+                if len(room_addrs) < 2:
+                    continue
+                in_batch = room_addrs & remaining_addrs
+                if not in_batch:
+                    continue
+                missing_in_room = room_addrs - in_batch
+                if not missing_in_room or (
+                    not is_on and len(in_batch) >= 2 and _all_known_off(missing_in_room)
+                ):
+                    matched_scenes.append((scene, set(in_batch)))
+                    remaining_addrs -= in_batch
+
+            # 3. Multi-room ALL OFF fallback when all untouched lights are already off.
+            if (
+                not is_on
+                and 0 in scene_map
+                and len(remaining_addrs) >= 2
+                and len(all_addrs) >= 2
+            ):
+                remaining_rooms = {
+                    self.data[addr].room_id
+                    for addr in remaining_addrs
+                    if addr in self.data
+                }
+                untouched = all_addrs - requested_addrs
+                if len(remaining_rooms) >= 2 and _all_known_off(untouched):
+                    matched_scenes.append((scene_map[0], set(remaining_addrs)))
+                    remaining_addrs.clear()
+
+        async def _run_scene(scene: FSLScene, covered_addrs: set[int]) -> None:
+            _LOGGER.debug(
+                "Coalesced %d light %s command(s) into Type 11 scene '%s' (scene_id=0x%06x)",
+                len(covered_addrs),
+                "ON" if is_on else "OFF",
+                scene.name,
+                scene.scene_id,
+            )
+            try:
+                await self.async_activate_scene(
+                    scene.scene_id,
+                    update_optimistic=False,
+                    schedule_poll=is_on,
+                )
+            except Exception as err:  # noqa: BLE001
+                for addr in covered_addrs:
+                    for batch_item in items_by_addr[addr]:
+                        if not batch_item.future.done():
+                            batch_item.future.set_exception(err)
+            else:
+                for addr in covered_addrs:
+                    for batch_item in items_by_addr[addr]:
+                        if not batch_item.future.done():
+                            batch_item.future.set_result(None)
+
+        async def _run_single(addr: int) -> None:
+            addr_items = items_by_addr[addr]
+            try:
+                await self.async_control_light(addr, addr_items[0].payload)
+            except Exception as err:  # noqa: BLE001
+                for batch_item in addr_items:
+                    if not batch_item.future.done():
+                        batch_item.future.set_exception(err)
+            else:
+                for batch_item in addr_items:
+                    if not batch_item.future.done():
+                        batch_item.future.set_result(None)
+
+        coros = [
+            *(_run_scene(scene, covered) for scene, covered in matched_scenes),
+            *(_run_single(addr) for addr in sorted(remaining_addrs)),
+        ]
+        try:
+            if coros:
+                await asyncio.gather(*coros)
+        finally:
+            for item in items:
+                if not item.future.done():
+                    item.future.cancel()
 
     def update_optimistic_state(
         self,

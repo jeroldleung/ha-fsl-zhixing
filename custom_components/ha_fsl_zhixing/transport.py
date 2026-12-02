@@ -27,6 +27,8 @@ from .const import (
     MSG_HEARTBEAT_RESP,
     MSG_PROBE_REQ,
     MSG_PROBE_RESP,
+    MSG_SCENE_CTRL_REQ,
+    MSG_SCENE_CTRL_RESP,
     MSG_SHORT_CTRL_REQ,
     MSG_SHORT_CTRL_RESP,
     MSG_STATUS_TRIGGER_REQ,
@@ -120,6 +122,13 @@ def _normalize_device_url(raw_url: str) -> str:
 def pack_frame(msg_type: int, seq: int, payload: bytes = b"") -> bytes:
     """Encode a FASTCON UDP frame with Little-Endian header."""
     return _HEADER_STRUCT.pack(msg_type, seq) + payload
+
+
+def encode_scene_id(scene_id: int) -> bytes:
+    """Encode a 24-bit Scene ID into 3-byte Big-Endian Type 11 payload."""
+    if scene_id < 0 or scene_id > 0xFFFFFF:
+        raise ValueError(f"Scene ID must be in 0..0xFFFFFF, got {scene_id}")
+    return scene_id.to_bytes(3, "big")
 
 
 def unpack_frame(data: bytes) -> tuple[int, int, bytes]:
@@ -520,6 +529,24 @@ class FSLUdpClient(asyncio.DatagramProtocol):
         payload = struct.pack("<H", short_addr) + control_payload
         await self.async_request(
             MSG_SHORT_CTRL_REQ, MSG_SHORT_CTRL_RESP, payload, timeout=timeout
+        )
+
+    async def async_activate_scene(
+        self,
+        scene_id: int,
+        *,
+        timeout: float | None = None,
+    ) -> None:
+        """Send a Type 11 Scene Control Request and await Type 12 ACK."""
+        payload = encode_scene_id(scene_id)
+        _LOGGER.debug(
+            "Sending Type 11 scene control to %s:%s (scene_id=0x%06x)",
+            self._host,
+            self._port,
+            scene_id,
+        )
+        await self.async_request(
+            MSG_SCENE_CTRL_REQ, MSG_SCENE_CTRL_RESP, payload, timeout=timeout
         )
 
     async def async_trigger_status_report(

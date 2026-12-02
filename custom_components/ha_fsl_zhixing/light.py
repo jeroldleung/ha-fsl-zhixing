@@ -29,6 +29,8 @@ from .catalog import (
 from .const import DOMAIN, FADE_SUPPORTED_MIN_FW, MAX_KELVIN, MIN_KELVIN
 from .coordinator import FSLDataUpdateCoordinator
 
+PARALLEL_UPDATES = 0
+
 __all__ = [
     "FSLLightEntity",
     "async_setup_entry",
@@ -247,7 +249,21 @@ class FSLLightEntity(CoordinatorEntity[FSLDataUpdateCoordinator], LightEntity):
             fw_version=device.fw_version,
             fade_enabled=self.coordinator.fade_transition,
         )
-        await self.coordinator.async_control_light(self._short_addr, payload)
+        is_plain_power = (
+            brightness is None
+            and kelvin is None
+            and rgb is None
+            and transition is None
+        )
+        if is_plain_power:
+            await self.coordinator.async_control_light_power(
+                self._short_addr,
+                is_on=True,
+                payload=payload,
+                context_id=self._context.id if self._context else None,
+            )
+        else:
+            await self.coordinator.async_control_light(self._short_addr, payload)
 
         next_mode: ColorMode | None = None
         if rgb is not None:
@@ -277,6 +293,14 @@ class FSLLightEntity(CoordinatorEntity[FSLDataUpdateCoordinator], LightEntity):
             fw_version=device.fw_version,
             fade_enabled=self.coordinator.fade_transition,
         )
-        await self.coordinator.async_control_light(self._short_addr, payload)
+        if transition is None:
+            await self.coordinator.async_control_light_power(
+                self._short_addr,
+                is_on=False,
+                payload=payload,
+                context_id=self._context.id if self._context else None,
+            )
+        else:
+            await self.coordinator.async_control_light(self._short_addr, payload)
         self.coordinator.update_optimistic_state(self._short_addr, is_on=False)
         self.async_write_ha_state()

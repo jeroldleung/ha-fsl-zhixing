@@ -37,7 +37,7 @@ Gateways act solely as the local UDP bridge and parent `via_device` in the Devic
 ## Out of Scope (Current Version)
 
 - **Radar / Induction Lights:** Microwave induction lights (`338` `LIGHT_INDUCTION` / `44876`, `44956`) and hanging wire lamp panels (`347` `HANGING_WIRE_LAMP_PANEL` / `45160`).
-- **Groups & Scenes:** Lighting groups (`grouplist` / Type 13) and scenes (`scenelist` / Type 11); use native Home Assistant groups and scenes instead.
+- **Groups:** Lighting groups (`grouplist` / Type 13); use native Home Assistant groups or synchronized gateway scenes ([scene.md](./scene.md)) instead.
 - **Non-Lighting Categories:** Relay switches, composite panels, scene panels, curtains, thermostats/HVAC, standalone sensors, and virtual remotes.
 - **Unmatched / Unverified Lights:**
   - BroadLink spec PIDs not in `default_dev_type.csv`: `43169` (`a1 a8` RGBW), `45559` (`f7 b1`), `45408` (`60 b1`), `45161` (`69 b0`).

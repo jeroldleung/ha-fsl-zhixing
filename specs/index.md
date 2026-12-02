@@ -15,7 +15,7 @@ Modular specifications derived from [`dev_docs/prd-integrate.md`](../dev_docs/pr
 | Spec | Domain / Capability |
 | :--- | :--- |
 | [transport.md](./transport.md) | Local UDP transport, binary framing, 15s keep-alive watchdog, `seq` deduplication, and extended addressing |
-| [manifest-sync.md](./manifest-sync.md) | Gateway manifest download (Type 5/6), Base64 decoding, room-to-Area sync, and `fsl.reload_devices` |
+| [manifest-sync.md](./manifest-sync.md) | Gateway manifest download (Type 5/6), Base64 decoding (`devlist`, `familyInfo`, `scenelist`), room-to-Area sync, and `fsl.reload_devices` |
 | [state-sync.md](./state-sync.md) | Async telemetry push (Type 15/16), staggered status polling (Type 17/18), and mesh congestion control |
 
 ## Devices & Entity Domains
@@ -23,7 +23,8 @@ Modular specifications derived from [`dev_docs/prd-integrate.md`](../dev_docs/pr
 | Spec | Domain / Capability |
 | :--- | :--- |
 | [device-catalog.md](./device-catalog.md) | 10 supported lighting types, 3 parent gateway models, shared `dev_t` handling, and out-of-scope boundaries |
-| [light.md](./light.md) | `light` domain: color modes, 6-byte payload encoding, brightness/Kelvin conversions, and fade transitions |
+| [light.md](./light.md) | `light` domain: color modes, 6-byte payload encoding, brightness/Kelvin conversions, fade transitions, and ALL ON/OFF scene coalescing |
+| [scene.md](./scene.md) | `scene` domain: Type 11/12 scene sync, Area placement, and HA default light ALL ON/OFF scene matching |
 
 ## Reference Documents
 

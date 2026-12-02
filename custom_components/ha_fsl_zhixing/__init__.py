@@ -27,7 +27,7 @@ _LOGGER = logging.getLogger(__name__)
 
 type FSLConfigEntry = ConfigEntry[FSLDataUpdateCoordinator]
 
-PLATFORMS = [Platform.LIGHT]
+PLATFORMS = [Platform.LIGHT, Platform.SCENE]
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 ATTR_ENTRY_ID = "entry_id"
 RELOAD_DEVICES_SCHEMA = vol.Schema({vol.Optional(ATTR_ENTRY_ID): str})

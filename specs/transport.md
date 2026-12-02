@@ -27,8 +27,9 @@
 
 Large deployments can exceed 255 sub-devices (`500+` per gateway). To prevent address collisions, handle short addresses consistently across message types:
 
-| Message Type | Direction | Short Address Encoding |
+| Message Type | Direction | Address / ID Encoding |
 | :--- | :--- | :--- |
-| **Type 9** (Control) | HA -> Gateway | 2-byte **Little-Endian** |
-| **Type 17** (Status Query) | HA -> Gateway | 2-byte **Big-Endian** (`MSB`, `LSB`) |
+| **Type 9** (Control) | HA -> Gateway | 2-byte **Little-Endian** short address |
+| **Type 11** (Scene Control) | HA -> Gateway | 3-byte **Big-Endian** Scene ID (`[GroupID, 0x00, SceneSeq]`) |
+| **Type 17** (Status Query) | HA -> Gateway | 2-byte **Big-Endian** (`MSB`, `LSB`) start short address |
 | **Type 15** (Telemetry Report) | Gateway -> HA | `0xC0` prefix for `<= 255`; `0xC1+` prefix for `> 255`: `Addr = ((Byte0 & 0x0F) << 8) | Byte4` (non-`0xC*` prefixes default high bits to `0`: `Addr = Byte4`) |

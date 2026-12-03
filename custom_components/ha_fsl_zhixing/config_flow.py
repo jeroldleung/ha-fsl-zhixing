@@ -66,7 +66,7 @@ OPTIONS_SCHEMA = vol.Schema(
         vol.Optional(CONF_FADE_TRANSITION, default=DEFAULT_FADE_TRANSITION): bool,
         vol.Optional(CONF_FILTER_IGNORED, default=DEFAULT_FILTER_IGNORED): bool,
         vol.Optional(CONF_POLL_INTERVAL, default=DEFAULT_POLL_INTERVAL): vol.All(
-            vol.Coerce(int), vol.Any(0, vol.Range(min=30, max=86400))
+            vol.Coerce(int), vol.Range(min=0, max=86400)
         ),
     }
 )
@@ -249,12 +249,20 @@ class FSLOptionsFlow(OptionsFlowWithReload):
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
         """Manage FSL integration options."""
+        errors: dict[str, str] = {}
         if user_input is not None:
-            return self.async_create_entry(data=user_input)
+            poll_interval = int(
+                user_input.get(CONF_POLL_INTERVAL, DEFAULT_POLL_INTERVAL)
+            )
+            if poll_interval != 0 and poll_interval < 30:
+                errors[CONF_POLL_INTERVAL] = "invalid_poll_interval"
+            else:
+                return self.async_create_entry(data=user_input)
 
         return self.async_show_form(
             step_id="init",
             data_schema=self.add_suggested_values_to_schema(
-                OPTIONS_SCHEMA, self.config_entry.options
+                OPTIONS_SCHEMA, user_input or self.config_entry.options
             ),
+            errors=errors,
         )

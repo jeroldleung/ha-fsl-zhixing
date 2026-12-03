@@ -23,6 +23,7 @@ from homeassistant.config_entries import SOURCE_USER
 from homeassistant.const import CONF_CODE, CONF_HOST, CONF_PORT
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.helpers.data_entry_flow import FlowManagerResourceView
 
 from .conftest import GATEWAY_IP, GATEWAY_MAC, MockConfigEntry, MockUdpGateway
 
@@ -318,10 +319,34 @@ async def test_reconfigure_flow_success_and_mismatch(
 async def test_options_flow(
     hass: HomeAssistant, setup_fsl: MockConfigEntry
 ) -> None:
-    """Update integration options and trigger automatic entry reload."""
+    """Serialize options schema, validate poll_interval, and trigger entry reload."""
     result = await hass.config_entries.options.async_init(setup_fsl.entry_id)
     assert result["type"] is FlowResultType.FORM
     assert result["step_id"] == "init"
+
+    # Verify the form schema serializes cleanly for the Home Assistant frontend API.
+    serialized = FlowManagerResourceView(hass.config_entries.options)._prepare_result_json(  # noqa: SLF001
+        result
+    )
+    poll_field = next(
+        field for field in serialized["data_schema"] if field["name"] == CONF_POLL_INTERVAL
+    )
+    assert poll_field["type"] == "integer"
+    assert poll_field["valueMin"] == 0
+    assert poll_field["valueMax"] == 86400
+
+    # Reject non-zero polling intervals below 30 seconds.
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"],
+        user_input={
+            CONF_FADE_TRANSITION: True,
+            CONF_FILTER_IGNORED: True,
+            CONF_POLL_INTERVAL: 15,
+        },
+    )
+    assert result["type"] is FlowResultType.FORM
+    assert result["step_id"] == "init"
+    assert result["errors"] == {CONF_POLL_INTERVAL: "invalid_poll_interval"}
 
     result = await hass.config_entries.options.async_configure(
         result["flow_id"],

@@ -48,6 +48,9 @@
           "poll_interval": "Status polling interval (seconds, 0 to disable)"
         }
       }
+    },
+    "error": {
+      "invalid_poll_interval": "Polling interval must be 0 (disabled) or between 30 and 86400 seconds."
     }
   },
   "services": {

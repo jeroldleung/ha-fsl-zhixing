@@ -16,6 +16,7 @@ Component file: `custom_components/ha_fsl_zhixing/config_flow.py`
 
 Allow users to configure runtime behavior after setup:
 
-- **Polling interval:** Configure periodic Type 17 status polling (or disable).
+- **Polling interval:** Configure periodic Type 17 status polling (`0` to disable, or `30–86400` seconds).
 - **Fade transitions:** Enable or disable smooth transition fading for lights with firmware `>= 58`.
-- **Filter ignored devices:** Include or exclude devices marked with `ignoreflag: true` in the gateway manifest.
+- **Filter ignored devices:** Include or exclude devices and scenes marked with `ignoreflag: true` in the gateway manifest.
+- **Replace light ALL ON / ALL OFF with gateway scenes (`use_scene_all_on_off`, default `false`):** When enabled, coalesce Home Assistant default multi-light ALL ON / ALL OFF commands onto matching gateway Type 11/12 ALL ON / ALL OFF scenes; when disabled (default), keep Home Assistant's standard per-device Type 9/10 light control.

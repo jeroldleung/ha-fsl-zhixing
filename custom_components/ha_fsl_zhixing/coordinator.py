@@ -37,11 +37,13 @@ from .const import (
     CONF_FILTER_IGNORED,
     CONF_GATEWAY_MAC,
     CONF_POLL_INTERVAL,
+    CONF_USE_SCENE_ALL_ON_OFF,
     DEFAULT_CLIENT_MAC,
     DEFAULT_FADE_TRANSITION,
     DEFAULT_FILTER_IGNORED,
     DEFAULT_POLL_INTERVAL,
     DEFAULT_UDP_PORT,
+    DEFAULT_USE_SCENE_ALL_ON_OFF,
     DOMAIN,
     MANIFEST_FETCH_MAX_RETRIES,
     MANIFEST_FETCH_RETRY_DELAY,
@@ -154,6 +156,11 @@ class FSLDataUpdateCoordinator(DataUpdateCoordinator[dict[int, FSLLightDevice]])
         )
         self.filter_ignored: bool = bool(
             config_entry.options.get(CONF_FILTER_IGNORED, DEFAULT_FILTER_IGNORED)
+        )
+        self.use_scene_all_on_off: bool = bool(
+            config_entry.options.get(
+                CONF_USE_SCENE_ALL_ON_OFF, DEFAULT_USE_SCENE_ALL_ON_OFF
+            )
         )
         self.poll_interval: int = poll_interval
 
@@ -699,9 +706,9 @@ class FSLDataUpdateCoordinator(DataUpdateCoordinator[dict[int, FSLLightDevice]])
         payload: bytes,
         context_id: str | None = None,
     ) -> None:
-        """Control light power, coalescing room/home ALL ON/OFF calls to Type 11 scenes."""
+        """Control light power, optionally coalescing ALL ON/OFF calls to Type 11 scenes."""
         scene_map = self._all_on_scenes if is_on else self._all_off_scenes
-        if not context_id or not scene_map:
+        if not self.use_scene_all_on_off or not context_id or not scene_map:
             await self.async_control_light(short_addr, payload)
             return
 

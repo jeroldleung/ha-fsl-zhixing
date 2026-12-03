@@ -55,9 +55,11 @@ CONF_GATEWAY_MAC = "gateway_mac"
 CONF_FADE_TRANSITION = "fade_transition"
 CONF_FILTER_IGNORED = "filter_ignored"
 CONF_POLL_INTERVAL = "poll_interval"
+CONF_USE_SCENE_ALL_ON_OFF = "use_scene_all_on_off"
 
 DEFAULT_FADE_TRANSITION = True
 DEFAULT_FILTER_IGNORED = True
 DEFAULT_POLL_INTERVAL = 0
+DEFAULT_USE_SCENE_ALL_ON_OFF = False
 
 SERVICE_RELOAD_DEVICES = "reload_devices"

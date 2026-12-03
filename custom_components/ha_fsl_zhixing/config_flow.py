@@ -21,11 +21,13 @@ from .const import (
     CONF_FILTER_IGNORED,
     CONF_GATEWAY_MAC,
     CONF_POLL_INTERVAL,
+    CONF_USE_SCENE_ALL_ON_OFF,
     DEFAULT_CLIENT_MAC,
     DEFAULT_FADE_TRANSITION,
     DEFAULT_FILTER_IGNORED,
     DEFAULT_POLL_INTERVAL,
     DEFAULT_UDP_PORT,
+    DEFAULT_USE_SCENE_ALL_ON_OFF,
     DOMAIN,
 )
 from .transport import (
@@ -65,6 +67,9 @@ OPTIONS_SCHEMA = vol.Schema(
     {
         vol.Optional(CONF_FADE_TRANSITION, default=DEFAULT_FADE_TRANSITION): bool,
         vol.Optional(CONF_FILTER_IGNORED, default=DEFAULT_FILTER_IGNORED): bool,
+        vol.Optional(
+            CONF_USE_SCENE_ALL_ON_OFF, default=DEFAULT_USE_SCENE_ALL_ON_OFF
+        ): bool,
         vol.Optional(CONF_POLL_INTERVAL, default=DEFAULT_POLL_INTERVAL): vol.All(
             vol.Coerce(int), vol.Range(min=0, max=86400)
         ),

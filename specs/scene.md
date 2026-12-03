@@ -33,9 +33,12 @@ Decode the Base64 `scenelist` entry from the Type 5/6 manifest:
 3. For `all_on` / `all_off` scenes, immediately apply an optimistic `is_on` update to all lights in the scene's scope (`roomId == 0` -> all gateway lights; `roomId > 0` -> lights in `roomId`) so the UI reflects power state without delay.
 4. Schedule a short delayed (`0.5 s`) background **Type 17** status poll for the scene's target lights to synchronize exact brightness, color temperature, and RGB values from the BLE mesh.
 
-## Default Light ALL ON / ALL OFF Scene Coalescing
+## Default Light ALL ON / ALL OFF Scene Coalescing (Optional)
 
-When Home Assistant invokes plain `light.turn_on` or `light.turn_off` (no `brightness`, `color_temp_kelvin`, `rgb_color`, or `transition` overrides) across multiple FSL lights in the same service call context (for example, an Area card toggle, Overview "Lights" header toggle, `light.turn_on(area_id=...)`, `light.turn_off(entity_id="all")`, or a Home Assistant Light Group):
+Controlled by the **`use_scene_all_on_off`** integration option (see [config-flow.md](./config-flow.md)):
+
+- **Disabled (default, `false`):** Home Assistant's default light ALL ON / ALL OFF behavior is preserved—each targeted light sends its own unicast **Type 9 / Type 10** command. Synchronized `scene.*` entities remain available for manual activation.
+- **Enabled (`true`):** When Home Assistant invokes plain `light.turn_on` or `light.turn_off` (no `brightness`, `color_temp_kelvin`, `rgb_color`, or `transition` overrides) across multiple FSL lights in the same service call context (for example, an Area card toggle, Overview "Lights" header toggle, `light.turn_on(area_id=...)`, `light.turn_off(entity_id="all")`, or a Home Assistant Light Group):
 
 1. Coalesce concurrent plain power calls sharing `(context_id, is_on)` on the next event-loop tick (`call_soon`, zero timer delay).
 2. **Whole House Exact Match:** If a `roomId == 0` `all_on` / `all_off` scene exists, the gateway has `>= 2` lights, and the batch covers all gateway lights, send a single **Type 11** Whole House scene instead of per-device Type 9/10 packets.

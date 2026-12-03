@@ -45,6 +45,7 @@
         "data": {
           "fade_transition": "Enable smooth fade transitions (FW >= 58)",
           "filter_ignored": "Filter ignored devices",
+          "use_scene_all_on_off": "Replace light ALL ON / ALL OFF with gateway scenes",
           "poll_interval": "Status polling interval (seconds, 0 to disable)"
         }
       }

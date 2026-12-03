@@ -52,4 +52,4 @@ When `transition` is provided on `light.turn_on` or `light.turn_off` (and enable
 
 ## ALL ON / ALL OFF Scene Coalescing
 
-Plain multi-light `light.turn_on` / `light.turn_off` calls (without brightness, color temperature, RGB, or transition overrides) targeting all lights in a room or the whole house are coalesced into a single **Type 11** gateway `ALL ON` / `ALL OFF` scene command instead of individual Type 9/10 unicast commands (see [scene.md](./scene.md)).
+By default (`use_scene_all_on_off = false`), multi-light `light.turn_on` / `light.turn_off` calls follow Home Assistant's default per-device **Type 9 / Type 10** behavior. When the `use_scene_all_on_off` option is enabled in the Options Flow, plain multi-light `light.turn_on` / `light.turn_off` calls (without brightness, color temperature, RGB, or transition overrides) targeting all lights in a room or the whole house are coalesced into a single **Type 11** gateway `ALL ON` / `ALL OFF` scene command instead (see [scene.md](./scene.md)).

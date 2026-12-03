@@ -38,6 +38,7 @@ Local-first Home Assistant custom integration for **FSL** smart lights connected
 
 - **Options** (**Settings → Devices & Services → FSL → Configure**):
   - **Enable smooth fade transitions (FW >= 58)**: Toggle firmware fade transitions on supported lights.
-  - **Filter ignored devices**: Exclude devices marked as ignored in the gateway manifest.
+  - **Filter ignored devices**: Exclude devices and scenes marked as ignored in the gateway manifest.
+  - **Replace light ALL ON / ALL OFF with gateway scenes**: When enabled, replace Home Assistant default light ALL ON / ALL OFF calls with matching gateway Type 11/12 ALL ON / ALL OFF scenes (disabled by default to keep standard per-device Type 9/10 control).
   - **Status polling interval**: Periodic status poll interval in seconds (`0` to disable, or `30`–`86400`).
 - **Reload devices**: Call the `fsl.reload_devices` action in **Developer Tools → Actions** after adding or renaming lights in the gateway.

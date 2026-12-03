@@ -24,6 +24,7 @@ from custom_components.ha_fsl_zhixing.catalog import (
     parse_scene,
 )
 from custom_components.ha_fsl_zhixing.const import (
+    CONF_USE_SCENE_ALL_ON_OFF,
     DOMAIN,
     SCENE_KIND_ALL_OFF,
     SCENE_KIND_ALL_ON,
@@ -195,13 +196,47 @@ async def test_scene_activation_sends_type11_updates_state_and_polls(
         )
 
 
+async def test_default_light_all_on_off_uses_type9_when_option_disabled(
+    hass: HomeAssistant,
+    setup_fsl: MockConfigEntry,
+    mock_gateway: MockUdpGateway,
+    area_registry: ar.AreaRegistry,
+) -> None:
+    """Keep HA default per-device Type 9/10 control when use_scene_all_on_off is False."""
+    assert setup_fsl.runtime_data.use_scene_all_on_off is False
+    living_room = area_registry.async_get_area_by_name("Living Room")
+    assert living_room is not None
+
+    # Whole House ALL ON sends per-device Type 9 commands, not a Type 11 scene.
+    mock_gateway.control_commands.clear()
+    mock_gateway.scene_commands.clear()
+    await hass.services.async_call(
+        LIGHT_DOMAIN, SERVICE_TURN_ON, {ATTR_ENTITY_ID: "all"}, blocking=True
+    )
+    await hass.async_block_till_done()
+    assert mock_gateway.scene_commands == []
+    assert sorted(addr for addr, _ in mock_gateway.control_commands) == [1, 2, 3, 264]
+    assert all(payload == b"\x80" for _, payload in mock_gateway.control_commands)
+
+    # Area ALL OFF sends per-device Type 9 0x00 commands, not a Type 11 scene.
+    mock_gateway.control_commands.clear()
+    mock_gateway.scene_commands.clear()
+    await hass.services.async_call(
+        LIGHT_DOMAIN, SERVICE_TURN_OFF, {ATTR_AREA_ID: living_room.id}, blocking=True
+    )
+    await hass.async_block_till_done()
+    assert mock_gateway.scene_commands == []
+    assert sorted(mock_gateway.control_commands) == [(1, b"\x00"), (2, b"\x00")]
+
+
 async def test_default_light_all_on_off_matches_whole_house_and_area_scenes(
     hass: HomeAssistant,
     setup_fsl: MockConfigEntry,
     mock_gateway: MockUdpGateway,
     area_registry: ar.AreaRegistry,
 ) -> None:
-    """Coalesce HA light ALL ON / ALL OFF calls to Type 11 scenes instead of Type 9."""
+    """Coalesce HA light ALL ON / ALL OFF calls to Type 11 scenes when option is enabled."""
+    setup_fsl.runtime_data.use_scene_all_on_off = True
     living_room = area_registry.async_get_area_by_name("Living Room")
     assert living_room is not None
 
@@ -309,6 +344,9 @@ async def test_partial_room_off_coalescing_and_fallback(
     room_only_scenes = [s for s in make_sample_scenelist() if s["roomId"] != 0]
     manifest = encode_manifest(three_lr_lights, scenelist=room_only_scenes)
     mock_session.get.return_value = wrap_http_request(build_http_response(manifest))
+    hass.config_entries.async_update_entry(
+        fsl_entry, options={CONF_USE_SCENE_ALL_ON_OFF: True}
+    )
 
     with patch(
         "custom_components.ha_fsl_zhixing.async_get_clientsession",

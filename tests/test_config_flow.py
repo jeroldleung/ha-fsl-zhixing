@@ -10,6 +10,7 @@ from custom_components.ha_fsl_zhixing.const import (
     CONF_FILTER_IGNORED,
     CONF_GATEWAY_MAC,
     CONF_POLL_INTERVAL,
+    CONF_USE_SCENE_ALL_ON_OFF,
     DEFAULT_CLIENT_MAC,
     DEFAULT_UDP_PORT,
     DOMAIN,
@@ -328,12 +329,14 @@ async def test_options_flow(
     serialized = FlowManagerResourceView(hass.config_entries.options)._prepare_result_json(  # noqa: SLF001
         result
     )
-    poll_field = next(
-        field for field in serialized["data_schema"] if field["name"] == CONF_POLL_INTERVAL
-    )
+    fields = {field["name"]: field for field in serialized["data_schema"]}
+    assert fields[CONF_USE_SCENE_ALL_ON_OFF]["type"] == "boolean"
+    assert fields[CONF_USE_SCENE_ALL_ON_OFF]["default"] is False
+    poll_field = fields[CONF_POLL_INTERVAL]
     assert poll_field["type"] == "integer"
     assert poll_field["valueMin"] == 0
     assert poll_field["valueMax"] == 86400
+    assert setup_fsl.runtime_data.use_scene_all_on_off is False
 
     # Reject non-zero polling intervals below 30 seconds.
     result = await hass.config_entries.options.async_configure(
@@ -341,6 +344,7 @@ async def test_options_flow(
         user_input={
             CONF_FADE_TRANSITION: True,
             CONF_FILTER_IGNORED: True,
+            CONF_USE_SCENE_ALL_ON_OFF: False,
             CONF_POLL_INTERVAL: 15,
         },
     )
@@ -353,6 +357,7 @@ async def test_options_flow(
         user_input={
             CONF_FADE_TRANSITION: False,
             CONF_FILTER_IGNORED: False,
+            CONF_USE_SCENE_ALL_ON_OFF: True,
             CONF_POLL_INTERVAL: 60,
         },
     )
@@ -362,10 +367,12 @@ async def test_options_flow(
     assert setup_fsl.options == {
         CONF_FADE_TRANSITION: False,
         CONF_FILTER_IGNORED: False,
+        CONF_USE_SCENE_ALL_ON_OFF: True,
         CONF_POLL_INTERVAL: 60,
     }
     assert setup_fsl.runtime_data.fade_transition is False
     assert setup_fsl.runtime_data.filter_ignored is False
+    assert setup_fsl.runtime_data.use_scene_all_on_off is True
     assert setup_fsl.runtime_data.poll_interval == 60
     # Ignored spotlight (short_addr=10) is included now that filter_ignored=False.
     assert 10 in setup_fsl.runtime_data.data

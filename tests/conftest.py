@@ -51,6 +51,8 @@ from custom_components.ha_fsl_zhixing.const import (
     MSG_DATA_REPORT_RESP,
     MSG_DEV_URL_REQ,
     MSG_DEV_URL_RESP,
+    MSG_GROUP_CTRL_REQ,
+    MSG_GROUP_CTRL_RESP,
     MSG_HEARTBEAT_REQ,
     MSG_HEARTBEAT_RESP,
     MSG_PROBE_REQ,
@@ -61,6 +63,8 @@ from custom_components.ha_fsl_zhixing.const import (
     MSG_SHORT_CTRL_RESP,
     MSG_STATUS_TRIGGER_REQ,
     MSG_STATUS_TRIGGER_RESP,
+    MSG_TEMP_GROUP_REQ,
+    MSG_TEMP_GROUP_RESP,
 )
 from custom_components.ha_fsl_zhixing.transport import pack_frame, parse_mac_bytes, unpack_frame
 
@@ -220,6 +224,16 @@ MANIFEST_URL = "192.168.1.50:50397/family.dat"
 def make_spid(dev_t: int) -> str:
     """Build a 16-byte BroadLink SPID hex string encoding dev_t in LE bytes 12-13."""
     return "00" * 12 + dev_t.to_bytes(2, "little").hex() + "0000"
+
+
+def decode_mask_addrs(start_addr: int, mask: bytes) -> list[int]:
+    """Decode a 13-byte Type 17/19 bitmask back into target short addresses."""
+    addrs: list[int] = []
+    for byte_idx, byte_val in enumerate(mask):
+        for bit_idx in range(8):
+            if byte_val & (1 << bit_idx):
+                addrs.append(start_addr + byte_idx * 8 + bit_idx)
+    return addrs
 
 
 def make_telemetry_chunk(short_addr: int, dev_payload: bytes) -> bytes:
@@ -523,6 +537,8 @@ class MockUdpGateway:
         self.received_by_type: dict[int, list[tuple[int, bytes]]] = defaultdict(list)
         self.control_commands: list[tuple[int, bytes]] = []
         self.scene_commands: list[int] = []
+        self.temp_group_commands: list[tuple[int, int, int, bytes]] = []
+        self.group_control_commands: list[tuple[int, int, bytes]] = []
         self.status_triggers: list[tuple[int, int, bytes]] = []
         self.telemetry_acks: list[int] = []
         self.telemetry_ack_addrs: list[tuple[str, int]] = []
@@ -533,6 +549,8 @@ class MockUdpGateway:
         self.drop_url_requests = False
         self.drop_control = False
         self.drop_scene = False
+        self.drop_temp_group = False
+        self.drop_group_control = False
         self.drop_status_trigger = False
         self.url_factory: Callable[[int], str] = lambda seq: f"{MANIFEST_URL}?seq={seq}"
 
@@ -593,6 +611,16 @@ class MockUdpGateway:
             self.scene_commands.append(scene_id)
             if not self.drop_scene:
                 self._reply(protocol, pack_frame(MSG_SCENE_CTRL_RESP, seq))
+        elif msg_type == MSG_GROUP_CTRL_REQ:
+            group_id, category_pid = struct.unpack_from(">BH", payload, 0)
+            self.group_control_commands.append((group_id, category_pid, payload[3:]))
+            if not self.drop_group_control:
+                self._reply(protocol, pack_frame(MSG_GROUP_CTRL_RESP, seq))
+        elif msg_type == MSG_TEMP_GROUP_REQ:
+            group_id, start_addr, cookie = struct.unpack_from("<BHH", payload, 0)
+            self.temp_group_commands.append((group_id, start_addr, cookie, payload[5:]))
+            if not self.drop_temp_group:
+                self._reply(protocol, pack_frame(MSG_TEMP_GROUP_RESP, seq))
         elif msg_type == MSG_STATUS_TRIGGER_REQ:
             delay_max, start_addr = struct.unpack_from(">BH", payload, 0)
             self.status_triggers.append((delay_max, start_addr, payload[3:]))

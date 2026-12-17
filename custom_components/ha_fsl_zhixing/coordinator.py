@@ -2,11 +2,13 @@
 
 import asyncio
 import base64
+from collections.abc import Callable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import timedelta
 import json
 import logging
+import random
 import re
 import time
 from typing import Any
@@ -16,9 +18,13 @@ import aiohttp
 from homeassistant.components.light import ColorMode
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_HOST, CONF_PORT
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.exceptions import ConfigEntryNotReady, HomeAssistantError
-from homeassistant.helpers import area_registry as ar, device_registry as dr
+from homeassistant.helpers import (
+    area_registry as ar,
+    device_registry as dr,
+    entity_registry as er,
+)
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .catalog import (
@@ -26,6 +32,7 @@ from .catalog import (
     FSLLightDevice,
     FSLLightState,
     FSLScene,
+    build_group_light_control_payload,
     decode_light_state,
     parse_gateway_device,
     parse_light_device,
@@ -45,6 +52,7 @@ from .const import (
     DEFAULT_UDP_PORT,
     DEFAULT_USE_SCENE_ALL_ON_OFF,
     DOMAIN,
+    FADE_SUPPORTED_MIN_FW,
     MANIFEST_FETCH_MAX_RETRIES,
     MANIFEST_FETCH_RETRY_DELAY,
     MANIFEST_HTTP_CONNECT_TIMEOUT,
@@ -60,11 +68,14 @@ from .const import (
     SCENE_KIND_ALL_OFF,
     SCENE_KIND_ALL_ON,
     SCENE_STATUS_POLL_DELAY,
+    TEMP_GROUP_ID_MAX,
+    TEMP_GROUP_ID_MIN,
 )
 from .transport import (
     FSLTransportError,
     FSLUdpClient,
     build_status_trigger_payloads,
+    build_temp_group_payloads,
     redact_url,
 )
 
@@ -115,11 +126,21 @@ def _merge_light_state(
 
 @dataclass(slots=True)
 class _PowerBatchItem:
-    """Single pending light power request awaiting batch scene coalescing."""
+    """Single pending light power request awaiting batch coalescing."""
 
     short_addr: int
     payload: bytes
     future: asyncio.Future[None]
+
+
+@dataclass(frozen=True, slots=True)
+class FSLGroupControlResult:
+    """Result of executing a Type 19 + Type 13 temporary group control command."""
+
+    group_id: int
+    cookie: int
+    short_addrs: tuple[int, ...]
+    payload: bytes
 
 
 class FSLDataUpdateCoordinator(DataUpdateCoordinator[dict[int, FSLLightDevice]]):
@@ -167,6 +188,10 @@ class FSLDataUpdateCoordinator(DataUpdateCoordinator[dict[int, FSLLightDevice]])
         self.data: dict[int, FSLLightDevice] = {}
         self.states: dict[int, FSLLightState] = {}
         self.scenes: dict[int, FSLScene] = {}
+        self.area_groups: dict[str, frozenset[int]] = {}
+        self._entity_id_by_addr: dict[int, str] = {}
+        self._addr_by_entity_id: dict[str, int] = {}
+        self._area_id_by_addr: dict[int, str] = {}
         self._all_on_scenes: dict[int, FSLScene] = {}
         self._all_off_scenes: dict[int, FSLScene] = {}
         self.gateway = FSLGatewayInfo(
@@ -176,6 +201,9 @@ class FSLDataUpdateCoordinator(DataUpdateCoordinator[dict[int, FSLLightDevice]])
         )
         self._gateway_available = True
         self._poll_lock = asyncio.Lock()
+        self._group_ctrl_lock = asyncio.Lock()
+        self._temp_group_id_cursor = TEMP_GROUP_ID_MIN - 1
+        self._temp_group_cookie = random.randint(1, 0xFFF0)
         self._recovery_task: asyncio.Task[None] | None = None
         self._poll_followup_task: asyncio.Task[None] | None = None
         self._scene_poll_task: asyncio.Task[None] | None = None
@@ -183,6 +211,8 @@ class FSLDataUpdateCoordinator(DataUpdateCoordinator[dict[int, FSLLightDevice]])
         self._power_batch_tasks: set[asyncio.Task[None]] = set()
         self._active_poll_responded: set[int] | None = None
         self._active_poll_event: asyncio.Event | None = None
+        self._unsub_entity_registry: Callable[[], None] | None = None
+        self._unsub_device_registry: Callable[[], None] | None = None
 
         self.client = FSLUdpClient(
             hass.loop,
@@ -237,8 +267,17 @@ class FSLDataUpdateCoordinator(DataUpdateCoordinator[dict[int, FSLLightDevice]])
         except FSLTransportError as err:
             _LOGGER.warning("Initial Type 17 status poll failed: %s", err)
 
+        self._async_start_area_group_listeners()
+        self.async_refresh_area_groups()
+
     async def async_shutdown(self) -> None:
-        """Cancel background tasks and close the UDP client."""
+        """Cancel background tasks, unsubscribe listeners, and close the UDP client."""
+        for unsub_attr in ("_unsub_entity_registry", "_unsub_device_registry"):
+            unsub: Callable[[], None] | None = getattr(self, unsub_attr)
+            if unsub is not None:
+                unsub()
+                setattr(self, unsub_attr, None)
+
         for key, items in list(self._power_batches.items()):
             self._power_batches.pop(key, None)
             for item in items:
@@ -438,7 +477,144 @@ class FSLDataUpdateCoordinator(DataUpdateCoordinator[dict[int, FSLLightDevice]])
             if short_addr in devices
         }
         self.async_set_updated_data(devices)
+        self.async_refresh_area_groups()
         return devices
+
+    @callback
+    def _async_start_area_group_listeners(self) -> None:
+        """Listen for HA Entity and Device Registry changes affecting Area light groups."""
+        if self._unsub_entity_registry is None:
+            self._unsub_entity_registry = self.hass.bus.async_listen(
+                er.EVENT_ENTITY_REGISTRY_UPDATED,
+                self._handle_entity_registry_updated,
+            )
+        if self._unsub_device_registry is None:
+            self._unsub_device_registry = self.hass.bus.async_listen(
+                dr.EVENT_DEVICE_REGISTRY_UPDATED,
+                self._handle_device_registry_updated,
+            )
+
+    @callback
+    def _handle_entity_registry_updated(
+        self, event: Event[er.EventEntityRegistryUpdatedData]
+    ) -> None:
+        """Refresh Area light groups when an FSL light entity is added, moved, or removed."""
+        data = event.data
+        action = data.get("action")
+        entity_id = data.get("entity_id", "")
+        if not entity_id.startswith("light."):
+            return
+        if action == "update":
+            changes = data.get("changes") or {}
+            if not ({"area_id", "device_id", "disabled_by", "entity_id"} & set(changes)):
+                return
+        if action != "remove":
+            ent_entry = er.async_get(self.hass).async_get(entity_id)
+            if ent_entry is None or ent_entry.config_entry_id != self._entry.entry_id:
+                return
+        elif entity_id not in self._addr_by_entity_id:
+            return
+        self.async_refresh_area_groups()
+
+    @callback
+    def _handle_device_registry_updated(
+        self, event: Event[dr.EventDeviceRegistryUpdatedData]
+    ) -> None:
+        """Refresh Area light groups when an FSL light device changes Area."""
+        data = event.data
+        action = data.get("action")
+        if action == "update":
+            changes = data.get("changes") or {}
+            if "area_id" not in changes:
+                return
+        elif action not in ("create", "remove"):
+            return
+        if action != "remove":
+            dev_entry = dr.async_get(self.hass).async_get(data.get("device_id", ""))
+            if (
+                dev_entry is None
+                or self._entry.entry_id not in dev_entry.config_entries
+            ):
+                return
+        self.async_refresh_area_groups()
+
+    @callback
+    def async_refresh_area_groups(self) -> dict[str, frozenset[int]]:
+        """Rebuild live HA Area -> FSL light short_addr groups from registries."""
+        sdid_to_addr = {dev.sdid: short_addr for short_addr, dev in self.data.items()}
+        ent_reg = er.async_get(self.hass)
+        dev_reg = dr.async_get(self.hass)
+
+        groups: dict[str, set[int]] = {}
+        entity_id_by_addr: dict[int, str] = {}
+        addr_by_entity_id: dict[str, int] = {}
+        area_id_by_addr: dict[int, str] = {}
+
+        for ent_entry in er.async_entries_for_config_entry(
+            ent_reg, self._entry.entry_id
+        ):
+            if ent_entry.domain != "light" or ent_entry.disabled_by is not None:
+                continue
+            short_addr = sdid_to_addr.get(ent_entry.unique_id)
+            if short_addr is None:
+                continue
+
+            entity_id_by_addr[short_addr] = ent_entry.entity_id
+            addr_by_entity_id[ent_entry.entity_id] = short_addr
+
+            area_id = ent_entry.area_id
+            if area_id is None and ent_entry.device_id is not None:
+                dev_entry = dev_reg.async_get(ent_entry.device_id)
+                if dev_entry is not None:
+                    area_id = dev_entry.area_id
+
+            if area_id is not None:
+                groups.setdefault(area_id, set()).add(short_addr)
+                area_id_by_addr[short_addr] = area_id
+
+        new_groups = {
+            area_id: frozenset(addrs) for area_id, addrs in groups.items() if addrs
+        }
+        if new_groups != self.area_groups:
+            _LOGGER.debug(
+                "Updated FSL Area light groups for %s: %s",
+                self._entry.entry_id,
+                {aid: sorted(addrs) for aid, addrs in new_groups.items()},
+            )
+
+        self.area_groups = new_groups
+        self._entity_id_by_addr = entity_id_by_addr
+        self._addr_by_entity_id = addr_by_entity_id
+        self._area_id_by_addr = area_id_by_addr
+        return new_groups
+
+    def entity_id_for_addr(self, short_addr: int) -> str | None:
+        """Return the active Home Assistant entity_id for a light short address."""
+        return self._entity_id_by_addr.get(short_addr)
+
+    def short_addr_for_entity_id(self, entity_id: str) -> int | None:
+        """Return the FSL short address for a Home Assistant light entity_id."""
+        return self._addr_by_entity_id.get(entity_id)
+
+    def area_id_for_addr(self, short_addr: int) -> str | None:
+        """Return the effective Home Assistant area_id for a light short address."""
+        return self._area_id_by_addr.get(short_addr)
+
+    def _next_temp_group_id(self) -> int:
+        """Return the next rotating temporary group ID in 225..255."""
+        if (
+            self._temp_group_id_cursor < TEMP_GROUP_ID_MIN
+            or self._temp_group_id_cursor >= TEMP_GROUP_ID_MAX
+        ):
+            self._temp_group_id_cursor = TEMP_GROUP_ID_MIN
+        else:
+            self._temp_group_id_cursor += 1
+        return self._temp_group_id_cursor
+
+    def _next_temp_group_cookie(self) -> int:
+        """Return the next non-zero 16-bit transaction cookie for Type 19."""
+        self._temp_group_cookie = (self._temp_group_cookie % 0xFFFF) + 1
+        return self._temp_group_cookie
 
     def _rebuild_power_scene_index(self) -> None:
         """Index room-scoped and Whole House ALL ON / ALL OFF scenes by room_id."""
@@ -627,6 +803,91 @@ class FSLDataUpdateCoordinator(DataUpdateCoordinator[dict[int, FSLLightDevice]])
                 f"Failed to send command to FSL light {short_addr}: {err}"
             ) from err
 
+    async def async_group_control_lights(
+        self,
+        short_addrs: Iterable[int],
+        *,
+        is_on: bool,
+        brightness: int | None = None,
+        color_temp_kelvin: int | None = None,
+        rgb_color: tuple[int, int, int] | None = None,
+        transition: float | None = None,
+        update_optimistic: bool = True,
+    ) -> FSLGroupControlResult:
+        """Create a temporary group (Type 19) and send a group control command (Type 13)."""
+        targets = sorted({addr for addr in short_addrs if addr in self.data})
+        if not targets:
+            raise ValueError("No valid FSL lights provided for group control")
+
+        fade_supported = all(
+            (fw := self.data[addr].fw_version) is not None
+            and fw >= FADE_SUPPORTED_MIN_FW
+            for addr in targets
+        )
+        control_payload = build_group_light_control_payload(
+            is_on=is_on,
+            brightness=brightness,
+            color_temp_kelvin=color_temp_kelvin,
+            rgb_color=rgb_color,
+            transition=transition,
+            fade_supported=fade_supported,
+            fade_enabled=self.fade_transition,
+        )
+
+        async with self._group_ctrl_lock:
+            group_id = self._next_temp_group_id()
+            cookie = self._next_temp_group_cookie()
+            temp_group_payloads = build_temp_group_payloads(group_id, targets, cookie)
+            _LOGGER.debug(
+                "Executing Type 19 + Type 13 group control (group_id=%d, cookie=0x%04x, "
+                "chunks=%d, targets=%s, payload=%s)",
+                group_id,
+                cookie,
+                len(temp_group_payloads),
+                targets,
+                control_payload.hex(" "),
+            )
+            try:
+                for chunk_payload in temp_group_payloads:
+                    await self.client.async_set_temp_group(chunk_payload)
+                await self.client.async_send_group_control(group_id, control_payload)
+            except FSLTransportError as err:
+                raise HomeAssistantError(
+                    f"Failed to send group command to FSL lights {targets}: {err}"
+                ) from err
+
+        if update_optimistic:
+            for addr in targets:
+                if not is_on:
+                    self.update_optimistic_state(addr, is_on=False)
+                else:
+                    modes = self.data[addr].spec.supported_color_modes
+                    opt_rgb = rgb_color if ColorMode.RGB in modes else None
+                    opt_kelvin = (
+                        color_temp_kelvin if ColorMode.COLOR_TEMP in modes else None
+                    )
+                    next_mode: ColorMode | None = None
+                    if opt_rgb is not None:
+                        next_mode = ColorMode.RGB
+                    elif opt_kelvin is not None:
+                        next_mode = ColorMode.COLOR_TEMP
+                    self.update_optimistic_state(
+                        addr,
+                        is_on=True,
+                        brightness_ha=brightness,
+                        color_temp_kelvin=opt_kelvin,
+                        rgb_color=opt_rgb,
+                        color_mode=next_mode,
+                    )
+            self.async_update_listeners()
+
+        return FSLGroupControlResult(
+            group_id=group_id,
+            cookie=cookie,
+            short_addrs=tuple(targets),
+            payload=control_payload,
+        )
+
     def _scene_target_short_addrs(self, scene: FSLScene | None) -> list[int]:
         """Return the light short addresses affected by a gateway scene."""
         if scene is None:
@@ -706,9 +967,8 @@ class FSLDataUpdateCoordinator(DataUpdateCoordinator[dict[int, FSLLightDevice]])
         payload: bytes,
         context_id: str | None = None,
     ) -> None:
-        """Control light power, optionally coalescing ALL ON/OFF calls to Type 11 scenes."""
-        scene_map = self._all_on_scenes if is_on else self._all_off_scenes
-        if not self.use_scene_all_on_off or not context_id or not scene_map:
+        """Control light power, coalescing Area/ALL ON/OFF to group or scene commands."""
+        if not context_id or len(self.data) < 2:
             await self.async_control_light(short_addr, payload)
             return
 
@@ -737,7 +997,7 @@ class FSLDataUpdateCoordinator(DataUpdateCoordinator[dict[int, FSLLightDevice]])
         task.add_done_callback(self._power_batch_tasks.discard)
 
     async def _async_flush_power_batch(self, key: tuple[str, bool]) -> None:
-        """Match coalesced light power calls to Type 11 ALL ON/OFF scenes or Type 9."""
+        """Coalesce light power calls to Type 11 scenes (if enabled), Type 19+13 groups, or Type 9."""
         items = self._power_batches.pop(key, None)
         if not items:
             return
@@ -752,6 +1012,7 @@ class FSLDataUpdateCoordinator(DataUpdateCoordinator[dict[int, FSLLightDevice]])
         remaining_addrs = set(requested_addrs)
         all_addrs = set(self.data)
         matched_scenes: list[tuple[FSLScene, set[int]]] = []
+        matched_group_addrs: set[int] = set()
 
         def _all_known_off(addrs: set[int]) -> bool:
             return all(
@@ -759,50 +1020,97 @@ class FSLDataUpdateCoordinator(DataUpdateCoordinator[dict[int, FSLLightDevice]])
                 for addr in addrs
             )
 
-        # 1. Exact Whole House match (room_id == 0).
-        if 0 in scene_map and len(all_addrs) >= 2 and requested_addrs >= all_addrs:
-            matched_scenes.append((scene_map[0], set(remaining_addrs)))
-            remaining_addrs.clear()
-        else:
-            # 2. Per-room matches (room_id > 0).
-            room_lights: dict[int, set[int]] = {}
-            for addr, dev in self.data.items():
-                if dev.room_id > 0:
-                    room_lights.setdefault(dev.room_id, set()).add(addr)
+        # Priority 1: Optional Type 11 gateway ALL ON / ALL OFF scene coalescing.
+        if self.use_scene_all_on_off and scene_map:
+            # 1a. Exact Whole House match (room_id == 0).
+            if 0 in scene_map and len(all_addrs) >= 2 and requested_addrs >= all_addrs:
+                matched_scenes.append((scene_map[0], set(remaining_addrs)))
+                remaining_addrs.clear()
+            else:
+                # 1b. Per-room matches (room_id > 0).
+                room_lights: dict[int, set[int]] = {}
+                for addr, dev in self.data.items():
+                    if dev.room_id > 0:
+                        room_lights.setdefault(dev.room_id, set()).add(addr)
 
-            for room_id in sorted(room_lights):
-                scene = scene_map.get(room_id)
-                if scene is None:
-                    continue
-                room_addrs = room_lights[room_id]
-                if len(room_addrs) < 2:
-                    continue
-                in_batch = room_addrs & remaining_addrs
-                if not in_batch:
-                    continue
-                missing_in_room = room_addrs - in_batch
-                if not missing_in_room or (
-                    not is_on and len(in_batch) >= 2 and _all_known_off(missing_in_room)
+                for room_id in sorted(room_lights):
+                    scene = scene_map.get(room_id)
+                    if scene is None:
+                        continue
+                    room_addrs = room_lights[room_id]
+                    if len(room_addrs) < 2:
+                        continue
+                    in_batch = room_addrs & remaining_addrs
+                    if not in_batch:
+                        continue
+                    missing_in_room = room_addrs - in_batch
+                    if not missing_in_room or (
+                        not is_on
+                        and len(in_batch) >= 2
+                        and _all_known_off(missing_in_room)
+                    ):
+                        matched_scenes.append((scene, set(in_batch)))
+                        remaining_addrs -= in_batch
+
+                # 1c. Multi-room ALL OFF fallback when all untouched lights are already off.
+                if (
+                    not is_on
+                    and 0 in scene_map
+                    and len(remaining_addrs) >= 2
+                    and len(all_addrs) >= 2
                 ):
-                    matched_scenes.append((scene, set(in_batch)))
-                    remaining_addrs -= in_batch
+                    remaining_rooms = {
+                        self.data[addr].room_id
+                        for addr in remaining_addrs
+                        if addr in self.data
+                    }
+                    untouched = all_addrs - requested_addrs
+                    if len(remaining_rooms) >= 2 and _all_known_off(untouched):
+                        matched_scenes.append((scene_map[0], set(remaining_addrs)))
+                        remaining_addrs.clear()
 
-            # 3. Multi-room ALL OFF fallback when all untouched lights are already off.
+        # Priority 2: Unified Type 19 + Type 13 temporary group control for HA Areas
+        # and Whole House ALL ON / ALL OFF calls.
+        if len(remaining_addrs) >= 2:
             if (
-                not is_on
-                and 0 in scene_map
-                and len(remaining_addrs) >= 2
+                not matched_scenes
                 and len(all_addrs) >= 2
+                and remaining_addrs >= all_addrs
             ):
-                remaining_rooms = {
-                    self.data[addr].room_id
-                    for addr in remaining_addrs
-                    if addr in self.data
-                }
-                untouched = all_addrs - requested_addrs
-                if len(remaining_rooms) >= 2 and _all_known_off(untouched):
-                    matched_scenes.append((scene_map[0], set(remaining_addrs)))
-                    remaining_addrs.clear()
+                matched_group_addrs.update(remaining_addrs)
+                remaining_addrs.clear()
+            else:
+                for area_id in sorted(self.area_groups):
+                    area_addrs = self.area_groups[area_id]
+                    if len(area_addrs) < 2:
+                        continue
+                    in_batch = area_addrs & remaining_addrs
+                    if not in_batch:
+                        continue
+                    missing_in_area = area_addrs - in_batch
+                    if not missing_in_area or (
+                        not is_on
+                        and len(in_batch) >= 2
+                        and _all_known_off(missing_in_area)
+                    ):
+                        matched_group_addrs.update(in_batch)
+                        remaining_addrs -= in_batch
+
+                # Multi-area ALL OFF fallback when all untouched lights are already off.
+                if (
+                    not is_on
+                    and len(remaining_addrs) >= 2
+                    and len(all_addrs) >= 2
+                ):
+                    remaining_areas = {
+                        self._area_id_by_addr[addr]
+                        for addr in remaining_addrs
+                        if addr in self._area_id_by_addr
+                    }
+                    untouched = all_addrs - requested_addrs
+                    if len(remaining_areas) >= 2 and _all_known_off(untouched):
+                        matched_group_addrs.update(remaining_addrs)
+                        remaining_addrs.clear()
 
         async def _run_scene(scene: FSLScene, covered_addrs: set[int]) -> None:
             _LOGGER.debug(
@@ -817,6 +1125,30 @@ class FSLDataUpdateCoordinator(DataUpdateCoordinator[dict[int, FSLLightDevice]])
                     scene.scene_id,
                     update_optimistic=False,
                     schedule_poll=is_on,
+                )
+            except Exception as err:  # noqa: BLE001
+                for addr in covered_addrs:
+                    for batch_item in items_by_addr[addr]:
+                        if not batch_item.future.done():
+                            batch_item.future.set_exception(err)
+            else:
+                for addr in covered_addrs:
+                    for batch_item in items_by_addr[addr]:
+                        if not batch_item.future.done():
+                            batch_item.future.set_result(None)
+
+        async def _run_group(covered_addrs: set[int]) -> None:
+            _LOGGER.debug(
+                "Coalesced %d light %s command(s) into Type 19 + Type 13 group control: %s",
+                len(covered_addrs),
+                "ON" if is_on else "OFF",
+                sorted(covered_addrs),
+            )
+            try:
+                await self.async_group_control_lights(
+                    covered_addrs,
+                    is_on=is_on,
+                    update_optimistic=False,
                 )
             except Exception as err:  # noqa: BLE001
                 for addr in covered_addrs:
@@ -844,6 +1176,7 @@ class FSLDataUpdateCoordinator(DataUpdateCoordinator[dict[int, FSLLightDevice]])
 
         coros = [
             *(_run_scene(scene, covered) for scene, covered in matched_scenes),
+            *([_run_group(matched_group_addrs)] if matched_group_addrs else []),
             *(_run_single(addr) for addr in sorted(remaining_addrs)),
         ]
         try:

@@ -39,6 +39,9 @@ Local-first Home Assistant custom integration for **FSL** smart lights connected
 - **Options** (**Settings → Devices & Services → FSL → Configure**):
   - **Enable smooth fade transitions (FW >= 58)**: Toggle firmware fade transitions on supported lights.
   - **Filter ignored devices**: Exclude devices and scenes marked as ignored in the gateway manifest.
-  - **Replace light ALL ON / ALL OFF with gateway scenes**: When enabled, replace Home Assistant default light ALL ON / ALL OFF calls with matching gateway Type 11/12 ALL ON / ALL OFF scenes (disabled by default to keep standard per-device Type 9/10 control).
+  - **Replace light ALL ON / ALL OFF with gateway scenes**: When enabled, replace Home Assistant default light ALL ON / ALL OFF calls with matching gateway Type 11/12 ALL ON / ALL OFF scenes (disabled by default; when disabled, Area and Whole House ALL ON / ALL OFF uses synchronized Type 19 + Type 13 temporary group control).
   - **Status polling interval**: Periodic status poll interval in seconds (`0` to disable, or `30`–`86400`).
+- **Area group control**: Home Assistant automatically tracks which FSL lights belong to each Home Assistant Area (updating immediately whenever lights are added, removed, or moved between Areas). Clicking ALL ON / ALL OFF for an Area with 2+ FSL lights creates a temporary group (Type 19) and sends a single synchronized group control command (Type 13).
+- **Group control action (`fsl.group_control`)**: Control any arbitrary subset of FSL lights simultaneously (by `entity_id`, `area_id`, and/or `short_addrs` such as `[1, 3, 4]`) via Type 19 + Type 13 with optional `brightness`, `brightness_pct`, `color_temp_kelvin`, `rgb_color`, and `transition`. Returns structured JSON when invoked with a response.
+- **AI Agent / LLM API (`FSL`)**: Automatically registers a Home Assistant LLM API (`fsl`) exposing `fsl_list_lights` and `fsl_group_control_lights` tools for Assist / Conversation Agents and the Home Assistant MCP Server.
 - **Reload devices**: Call the `fsl.reload_devices` action in **Developer Tools → Actions** after adding or renaming lights in the gateway.

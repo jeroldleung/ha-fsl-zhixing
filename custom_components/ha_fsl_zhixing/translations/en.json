@@ -64,6 +64,52 @@
           "description": "Optional FSL gateway config entry to reload. Reloads all FSL entries when omitted."
         }
       }
+    },
+    "group_control": {
+      "name": "Group control lights",
+      "description": "Create an ephemeral gateway temporary group (Type 19) for the selected FSL lights and send a single synchronized group control command (Type 13).",
+      "fields": {
+        "action": {
+          "name": "Action",
+          "description": "Power action to send to the temporary group ('turn_on' or 'turn_off')."
+        },
+        "entity_id": {
+          "name": "Lights",
+          "description": "One or more FSL light entity IDs to control together."
+        },
+        "area_id": {
+          "name": "Areas",
+          "description": "One or more Home Assistant areas whose FSL lights should be controlled together."
+        },
+        "short_addrs": {
+          "name": "Short addresses",
+          "description": "Optional list of FSL BLE short addresses (e.g. [1, 3, 4]) to include in the temporary group."
+        },
+        "brightness": {
+          "name": "Brightness",
+          "description": "Target brightness value (1-255). Valid only with 'turn_on'."
+        },
+        "brightness_pct": {
+          "name": "Brightness percentage",
+          "description": "Target brightness percentage (1-100). Valid only with 'turn_on'."
+        },
+        "color_temp_kelvin": {
+          "name": "Color temperature",
+          "description": "Target color temperature in Kelvin (2700-6500). Valid only with 'turn_on'."
+        },
+        "rgb_color": {
+          "name": "RGB color",
+          "description": "Target RGB color as [red, green, blue] (0-255 each). Valid only with 'turn_on'."
+        },
+        "transition": {
+          "name": "Transition",
+          "description": "Optional fade transition in seconds (0 for instant, >0 for smooth fade when all targeted lights support FW >= 58)."
+        },
+        "entry_id": {
+          "name": "Config entry",
+          "description": "Optional FSL gateway config entry when multiple gateways are configured."
+        }
+      }
     }
   }
 }

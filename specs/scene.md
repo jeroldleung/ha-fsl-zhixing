@@ -37,7 +37,7 @@ Decode the Base64 `scenelist` entry from the Type 5/6 manifest:
 
 Controlled by the **`use_scene_all_on_off`** integration option (see [config-flow.md](./config-flow.md)):
 
-- **Disabled (default, `false`):** Home Assistant's default light ALL ON / ALL OFF behavior is preserved—each targeted light sends its own unicast **Type 9 / Type 10** command. Synchronized `scene.*` entities remain available for manual activation.
+- **Disabled (default, `false`):** Gateway Type 11 ALL ON/OFF scenes are not substituted automatically; Area and Whole House light ALL ON/OFF calls instead use synchronized **Type 19 + Type 13** temporary group control (see [group-control.md](./group-control.md)). Synchronized `scene.*` entities remain available for manual activation.
 - **Enabled (`true`):** When Home Assistant invokes plain `light.turn_on` or `light.turn_off` (no `brightness`, `color_temp_kelvin`, `rgb_color`, or `transition` overrides) across multiple FSL lights in the same service call context (for example, an Area card toggle, Overview "Lights" header toggle, `light.turn_on(area_id=...)`, `light.turn_off(entity_id="all")`, or a Home Assistant Light Group):
 
 1. Coalesce concurrent plain power calls sharing `(context_id, is_on)` on the next event-loop tick (`call_soon`, zero timer delay).

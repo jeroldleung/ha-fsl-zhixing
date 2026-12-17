@@ -548,6 +548,48 @@ def wc_to_kelvin(warm: int, cool: int) -> int | None:
     return max(MIN_KELVIN, min(MAX_KELVIN, kelvin))
 
 
+def build_group_light_control_payload(
+    *,
+    is_on: bool,
+    brightness: int | None = None,
+    color_temp_kelvin: int | None = None,
+    rgb_color: tuple[int, int, int] | None = None,
+    transition: float | None = None,
+    fade_supported: bool = False,
+    fade_enabled: bool = True,
+) -> bytes:
+    """Encode a BroadLink lighting control payload for Type 13 group multicast.
+
+    Uses single-byte 0x00 (off), 0x80 (restore on), 0x80|bri (brightness-only so
+    each light keeps its own CCT/RGB), or 6-byte [Bri/Power, B, R, G, W, C] when
+    color temperature or RGB color is specified.
+    """
+    prefix = b""
+    if transition is not None and fade_supported:
+        prefix = b"\x80" if (transition > 0 and fade_enabled) else b"\x00"
+
+    if not is_on:
+        return prefix + b"\x00"
+
+    if brightness is None and color_temp_kelvin is None and rgb_color is None:
+        return prefix + b"\x80"
+
+    byte0 = (
+        0x80 | ha_brightness_to_bl(brightness) if brightness is not None else 0x80
+    )
+
+    if color_temp_kelvin is None and rgb_color is None:
+        return prefix + bytes([byte0])
+
+    b_val = r_val = g_val = w_val = c_val = 0
+    if rgb_color is not None:
+        r_val, g_val, b_val = rgb_color
+    elif color_temp_kelvin is not None:
+        w_val, c_val = kelvin_to_wc(color_temp_kelvin)
+
+    return prefix + bytes([byte0, b_val, r_val, g_val, w_val, c_val])
+
+
 def decode_light_state(payload: bytes, spec: FSLLightSpec) -> FSLLightState | None:
     """Decode a BroadLink Type 15 lighting payload into an FSLLightState."""
     if not payload:

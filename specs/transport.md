@@ -31,5 +31,7 @@ Large deployments can exceed 255 sub-devices (`500+` per gateway). To prevent ad
 | :--- | :--- | :--- |
 | **Type 9** (Control) | HA -> Gateway | 2-byte **Little-Endian** short address |
 | **Type 11** (Scene Control) | HA -> Gateway | 3-byte **Big-Endian** Scene ID (`[GroupID, 0x00, SceneSeq]`) |
+| **Type 13** (Group Control) | HA -> Gateway | 1-byte `group_id` (`0–255`) + 2-byte **Big-Endian** Category PID (`0x2AA8` for lighting) + control payload |
 | **Type 17** (Status Query) | HA -> Gateway | 2-byte **Big-Endian** (`MSB`, `LSB`) start short address |
+| **Type 19** (Set Temporary Group) | HA -> Gateway | 1-byte `group_id` (`225–255`) + 2-byte **Little-Endian** `start_addr` + 2-byte **Little-Endian** `cookie` + 13-byte mask |
 | **Type 15** (Telemetry Report) | Gateway -> HA | `0xC0` prefix for `<= 255`; `0xC1+` prefix for `> 255`: `Addr = ((Byte0 & 0x0F) << 8) | Byte4` (non-`0xC*` prefixes default high bits to `0`: `Addr = Byte4`) |

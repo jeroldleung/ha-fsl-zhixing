@@ -36,6 +36,7 @@ from .conftest import (
     MockConfigEntry,
     MockUdpGateway,
     build_http_response,
+    decode_mask_addrs,
     encode_manifest,
     make_sample_devlist,
     make_sample_scenelist,
@@ -196,37 +197,55 @@ async def test_scene_activation_sends_type11_updates_state_and_polls(
         )
 
 
-async def test_default_light_all_on_off_uses_type9_when_option_disabled(
+async def test_default_light_all_on_off_uses_group_control_when_scene_option_disabled(
     hass: HomeAssistant,
     setup_fsl: MockConfigEntry,
     mock_gateway: MockUdpGateway,
     area_registry: ar.AreaRegistry,
 ) -> None:
-    """Keep HA default per-device Type 9/10 control when use_scene_all_on_off is False."""
+    """Use Type 19 + Type 13 group control (not Type 11 scenes) when use_scene_all_on_off is False."""
     assert setup_fsl.runtime_data.use_scene_all_on_off is False
     living_room = area_registry.async_get_area_by_name("Living Room")
     assert living_room is not None
 
-    # Whole House ALL ON sends per-device Type 9 commands, not a Type 11 scene.
+    # Whole House ALL ON sends Type 19 + Type 13 group control, not Type 11 scenes or Type 9.
     mock_gateway.control_commands.clear()
     mock_gateway.scene_commands.clear()
+    mock_gateway.temp_group_commands.clear()
+    mock_gateway.group_control_commands.clear()
     await hass.services.async_call(
         LIGHT_DOMAIN, SERVICE_TURN_ON, {ATTR_ENTITY_ID: "all"}, blocking=True
     )
     await hass.async_block_till_done()
     assert mock_gateway.scene_commands == []
-    assert sorted(addr for addr, _ in mock_gateway.control_commands) == [1, 2, 3, 264]
-    assert all(payload == b"\x80" for _, payload in mock_gateway.control_commands)
+    assert mock_gateway.control_commands == []
+    assert len(mock_gateway.group_control_commands) == 1
+    group_id, category_pid, ctrl = mock_gateway.group_control_commands[0]
+    assert category_pid == 0x2AA8
+    assert ctrl == b"\x80"
+    grouped_addrs = sorted(
+        addr
+        for tg_gid, start_addr, _cookie, mask in mock_gateway.temp_group_commands
+        if tg_gid == group_id
+        for addr in decode_mask_addrs(start_addr, mask)
+    )
+    assert grouped_addrs == [1, 2, 3, 264]
 
-    # Area ALL OFF sends per-device Type 9 0x00 commands, not a Type 11 scene.
+    # Area ALL OFF sends Type 19 + Type 13 group 0x00 command, not Type 11 scene or Type 9.
     mock_gateway.control_commands.clear()
     mock_gateway.scene_commands.clear()
+    mock_gateway.temp_group_commands.clear()
+    mock_gateway.group_control_commands.clear()
     await hass.services.async_call(
         LIGHT_DOMAIN, SERVICE_TURN_OFF, {ATTR_AREA_ID: living_room.id}, blocking=True
     )
     await hass.async_block_till_done()
     assert mock_gateway.scene_commands == []
-    assert sorted(mock_gateway.control_commands) == [(1, b"\x00"), (2, b"\x00")]
+    assert mock_gateway.control_commands == []
+    assert len(mock_gateway.temp_group_commands) == 1
+    tg_gid, start_addr, _cookie, mask = mock_gateway.temp_group_commands[0]
+    assert decode_mask_addrs(start_addr, mask) == [1, 2]
+    assert mock_gateway.group_control_commands == [(tg_gid, 0x2AA8, b"\x00")]
 
 
 async def test_default_light_all_on_off_matches_whole_house_and_area_scenes(

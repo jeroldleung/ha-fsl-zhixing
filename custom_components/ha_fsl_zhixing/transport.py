@@ -19,10 +19,13 @@ from .const import (
     DISCOVERY_TIMEOUT,
     HEARTBEAT_INTERVAL,
     HEARTBEAT_MAX_MISSED,
+    LIGHT_CATEGORY_PID,
     MSG_DATA_REPORT_REQ,
     MSG_DATA_REPORT_RESP,
     MSG_DEV_URL_REQ,
     MSG_DEV_URL_RESP,
+    MSG_GROUP_CTRL_REQ,
+    MSG_GROUP_CTRL_RESP,
     MSG_HEARTBEAT_REQ,
     MSG_HEARTBEAT_RESP,
     MSG_PROBE_REQ,
@@ -33,12 +36,18 @@ from .const import (
     MSG_SHORT_CTRL_RESP,
     MSG_STATUS_TRIGGER_REQ,
     MSG_STATUS_TRIGGER_RESP,
+    MSG_TEMP_GROUP_REQ,
+    MSG_TEMP_GROUP_RESP,
     POLL_CHUNK_SIZE,
     POLL_MASK_BYTES,
     POLL_SINGLE_DELAY_MAX,
     POLL_SWEEP_DELAY_MAX,
     REQUEST_TIMEOUT,
     SEQ_DEDUP_CACHE_SIZE,
+    TEMP_GROUP_CHUNK_SIZE,
+    TEMP_GROUP_ID_MAX,
+    TEMP_GROUP_ID_MIN,
+    TEMP_GROUP_MASK_BYTES,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -129,6 +138,66 @@ def encode_scene_id(scene_id: int) -> bytes:
     if scene_id < 0 or scene_id > 0xFFFFFF:
         raise ValueError(f"Scene ID must be in 0..0xFFFFFF, got {scene_id}")
     return scene_id.to_bytes(3, "big")
+
+
+def encode_group_control_payload(
+    group_id: int,
+    control_payload: bytes,
+    *,
+    category_pid: int = LIGHT_CATEGORY_PID,
+) -> bytes:
+    """Encode a Type 13 Group Control payload: group_id (1B) + PID (2B BE) + control."""
+    if not 0 <= group_id <= 0xFF:
+        raise ValueError(f"Group ID must be in 0..255, got {group_id}")
+    if not 0 <= category_pid <= 0xFFFF:
+        raise ValueError(f"Category PID must be in 0..0xFFFF, got {category_pid}")
+    if not control_payload:
+        raise ValueError("Group control payload must not be empty")
+    return struct.pack(">BH", group_id, category_pid) + control_payload
+
+
+def build_temp_group_payloads(
+    group_id: int,
+    short_addrs: Iterable[int],
+    cookie: int,
+) -> list[bytes]:
+    """Build Type 19 payloads chunked to at most 104 devices per 13-byte mask.
+
+    All chunks for a transaction share the same group_id (225-255) and cookie so
+    devices spanning > 104 addresses remain in the same temporary group.
+    """
+    if not TEMP_GROUP_ID_MIN <= group_id <= TEMP_GROUP_ID_MAX:
+        raise ValueError(
+            f"Temporary group ID must be in {TEMP_GROUP_ID_MIN}..{TEMP_GROUP_ID_MAX}, "
+            f"got {group_id}"
+        )
+    if not 0 <= cookie <= 0xFFFF:
+        raise ValueError(f"Temporary group cookie must be in 0..0xFFFF, got {cookie}")
+
+    unique_addrs: set[int] = set()
+    for addr in short_addrs:
+        if not 0 <= addr <= 0xFFFF:
+            raise ValueError(f"Short address must be in 0..0xFFFF, got {addr}")
+        unique_addrs.add(addr)
+
+    sorted_addrs = sorted(unique_addrs)
+    if not sorted_addrs:
+        return []
+
+    payloads: list[bytes] = []
+    idx = 0
+    total = len(sorted_addrs)
+    while idx < total:
+        start_addr = sorted_addrs[idx]
+        mask = bytearray(TEMP_GROUP_MASK_BYTES)
+        while idx < total and sorted_addrs[idx] < start_addr + TEMP_GROUP_CHUNK_SIZE:
+            offset = sorted_addrs[idx] - start_addr
+            mask[offset // 8] |= 1 << (offset % 8)
+            idx += 1
+        payloads.append(
+            struct.pack("<BHH", group_id, start_addr, cookie) + bytes(mask)
+        )
+    return payloads
 
 
 def unpack_frame(data: bytes) -> tuple[int, int, bytes]:
@@ -547,6 +616,52 @@ class FSLUdpClient(asyncio.DatagramProtocol):
         )
         await self.async_request(
             MSG_SCENE_CTRL_REQ, MSG_SCENE_CTRL_RESP, payload, timeout=timeout
+        )
+
+    async def async_set_temp_group(
+        self,
+        temp_group_payload: bytes,
+        *,
+        timeout: float | None = None,
+    ) -> None:
+        """Send a Type 19 Set Temporary Group Request and await Type 20 ACK."""
+        if _LOGGER.isEnabledFor(logging.DEBUG):
+            _LOGGER.debug(
+                "Sending Type 19 temporary group to %s:%s: %s",
+                self._host,
+                self._port,
+                temp_group_payload.hex(" "),
+            )
+        await self.async_request(
+            MSG_TEMP_GROUP_REQ,
+            MSG_TEMP_GROUP_RESP,
+            temp_group_payload,
+            timeout=timeout,
+        )
+
+    async def async_send_group_control(
+        self,
+        group_id: int,
+        control_payload: bytes,
+        *,
+        category_pid: int = LIGHT_CATEGORY_PID,
+        timeout: float | None = None,
+    ) -> None:
+        """Send a Type 13 Group Control Request and await Type 14 ACK."""
+        payload = encode_group_control_payload(
+            group_id, control_payload, category_pid=category_pid
+        )
+        if _LOGGER.isEnabledFor(logging.DEBUG):
+            _LOGGER.debug(
+                "Sending Type 13 group control to %s:%s (group_id=%d, pid=0x%04x, ctrl=%s)",
+                self._host,
+                self._port,
+                group_id,
+                category_pid,
+                control_payload.hex(" "),
+            )
+        await self.async_request(
+            MSG_GROUP_CTRL_REQ, MSG_GROUP_CTRL_RESP, payload, timeout=timeout
         )
 
     async def async_trigger_status_report(

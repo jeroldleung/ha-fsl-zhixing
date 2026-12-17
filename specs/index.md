@@ -23,8 +23,9 @@ Modular specifications derived from [`dev_docs/prd-integrate.md`](../dev_docs/pr
 | Spec | Domain / Capability |
 | :--- | :--- |
 | [device-catalog.md](./device-catalog.md) | 10 supported lighting types, 3 parent gateway models, shared `dev_t` handling, and out-of-scope boundaries |
-| [light.md](./light.md) | `light` domain: color modes, 6-byte payload encoding, brightness/Kelvin conversions, fade transitions, and ALL ON/OFF scene coalescing |
-| [scene.md](./scene.md) | `scene` domain: Type 11/12 scene sync, Area placement, and HA default light ALL ON/OFF scene matching |
+| [light.md](./light.md) | `light` domain: color modes, 6-byte payload encoding, brightness/Kelvin conversions, fade transitions, and ALL ON/OFF coalescing |
+| [scene.md](./scene.md) | `scene` domain: Type 11/12 scene sync, Area placement, and optional HA default light ALL ON/OFF scene matching |
+| [group-control.md](./group-control.md) | Unified Type 19 + Type 13 temporary group control, live HA Area group tracking, `fsl.group_control` service, and FSL LLM API |
 
 ## Reference Documents
 

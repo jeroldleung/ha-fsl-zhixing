@@ -8,9 +8,12 @@ from custom_components.ha_fsl_zhixing.const import (
     DEFAULT_UDP_PORT,
     DISCOVERY_BROADCAST_ADDR,
     HEARTBEAT_MAX_MISSED,
+    LIGHT_CATEGORY_PID,
+    MSG_GROUP_CTRL_REQ,
     MSG_PROBE_REQ,
     MSG_SCENE_CTRL_REQ,
     MSG_SHORT_CTRL_REQ,
+    MSG_TEMP_GROUP_REQ,
     SEQ_DEDUP_CACHE_SIZE,
 )
 from custom_components.ha_fsl_zhixing.transport import (
@@ -19,6 +22,8 @@ from custom_components.ha_fsl_zhixing.transport import (
     FSLUdpClient,
     async_discover_gateways,
     build_status_trigger_payloads,
+    build_temp_group_payloads,
+    encode_group_control_payload,
     encode_scene_id,
     format_mac_bytes,
     pack_frame,
@@ -375,5 +380,93 @@ async def test_activate_scene_sends_type11_and_handles_timeout(
         mock_gateway.drop_scene = True
         with pytest.raises(FSLTimeoutError):
             await client.async_activate_scene(0x000002, timeout=0.01)
+    finally:
+        await client.async_close()
+
+
+def test_build_temp_group_payloads_matches_spec_and_chunks() -> None:
+    """Encode Type 19 temporary group payloads per FASTCON v0.8 spec and chunk > 104."""
+    assert build_temp_group_payloads(230, [], 0x0309) == []
+
+    # Exact hex example from FASTCON BLE Gateway UDP Open Interface Section 2.5 Type 19:
+    # 13 00 02 b1 e6 04 01 09 03 1f 00 00 00 00 00 00 00 00 00 00 00 00
+    spec_payloads = build_temp_group_payloads(0xE6, [260, 261, 262, 263, 264], 0x0309)
+    assert len(spec_payloads) == 1
+    assert pack_frame(MSG_TEMP_GROUP_REQ, 0xB102, spec_payloads[0]) == bytes.fromhex(
+        "13 00 02 b1 e6 04 01 09 03 1f 00 00 00 00 00 00 00 00 00 00 00 00"
+    )
+
+    # Multi-chunk spanning > 104 addresses shares group_id and cookie across all chunks.
+    chunks = build_temp_group_payloads(225, [264, 1, 105, 104, 1], 0x1234)
+    assert len(chunks) == 3
+    g1, s1, c1 = struct.unpack_from("<BHH", chunks[0], 0)
+    assert (g1, s1, c1) == (225, 1, 0x1234)
+    assert chunks[0][5] == 0x01
+    assert chunks[0][5 + 12] == 0x80
+
+    g2, s2, c2 = struct.unpack_from("<BHH", chunks[1], 0)
+    assert (g2, s2, c2) == (225, 105, 0x1234)
+    assert chunks[1][5] == 0x01
+
+    g3, s3, c3 = struct.unpack_from("<BHH", chunks[2], 0)
+    assert (g3, s3, c3) == (225, 264, 0x1234)
+    assert chunks[2][5] == 0x01
+
+    with pytest.raises(ValueError, match="225..255"):
+        build_temp_group_payloads(224, [1], 1)
+    with pytest.raises(ValueError, match="225..255"):
+        build_temp_group_payloads(256, [1], 1)
+    with pytest.raises(ValueError, match="cookie"):
+        build_temp_group_payloads(225, [1], 0x10000)
+    with pytest.raises(ValueError, match="Short address"):
+        build_temp_group_payloads(225, [-1], 1)
+
+
+def test_encode_group_control_payload_matches_spec() -> None:
+    """Encode Type 13 Group Control payloads per FASTCON v0.8 spec."""
+    # Exact hex example from Section 2.5 Type 13:
+    # 0d 00 90 7f db 2a a8 00
+    payload = encode_group_control_payload(0xDB, b"\x00")
+    assert pack_frame(MSG_GROUP_CTRL_REQ, 0x7F90, payload) == bytes.fromhex(
+        "0d 00 90 7f db 2a a8 00"
+    )
+
+    with pytest.raises(ValueError, match="0..255"):
+        encode_group_control_payload(256, b"\x00")
+    with pytest.raises(ValueError, match="Category PID"):
+        encode_group_control_payload(225, b"\x00", category_pid=0x10000)
+    with pytest.raises(ValueError, match="empty"):
+        encode_group_control_payload(225, b"")
+
+
+async def test_temp_group_and_group_control_udp_requests(
+    hass: HomeAssistant, mock_gateway: MockUdpGateway
+) -> None:
+    """Send Type 19 (Set Temporary Group) and Type 13 (Group Control) and handle timeouts."""
+    client = FSLUdpClient(hass.loop, GATEWAY_IP, DEFAULT_UDP_PORT)
+    await client.async_connect()
+    try:
+        tg_payload = build_temp_group_payloads(230, [1, 3, 4], 0x0042)[0]
+        await client.async_set_temp_group(tg_payload, timeout=0.1)
+        assert mock_gateway.temp_group_commands == [
+            (230, 1, 0x0042, bytes([0x0D]) + b"\x00" * 12)
+        ]
+
+        await client.async_send_group_control(230, b"\x80", timeout=0.1)
+        assert mock_gateway.group_control_commands == [
+            (230, LIGHT_CATEGORY_PID, b"\x80")
+        ]
+        assert (
+            mock_gateway.received_by_type[MSG_GROUP_CTRL_REQ][-1][1]
+            == bytes.fromhex("e6 2a a8 80")
+        )
+
+        mock_gateway.drop_temp_group = True
+        with pytest.raises(FSLTimeoutError):
+            await client.async_set_temp_group(tg_payload, timeout=0.01)
+
+        mock_gateway.drop_group_control = True
+        with pytest.raises(FSLTimeoutError):
+            await client.async_send_group_control(230, b"\x00", timeout=0.01)
     finally:
         await client.async_close()
